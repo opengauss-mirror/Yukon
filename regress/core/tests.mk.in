@@ -13,6 +13,7 @@
 # **********************************************************************
 
 POSTGIS_PGSQL_VERSION=@POSTGIS_PGSQL_VERSION@
+POSTGIS_GSSQL_VERSION=@POSTGIS_GSSQL_VERSION@
 POSTGIS_GEOS_VERSION=@POSTGIS_GEOS_VERSION@
 HAVE_JSON=@HAVE_JSON@
 HAVE_SPGIST=@HAVE_SPGIST@
@@ -31,11 +32,8 @@ RUNTESTFLAGS_INTERNAL += \
 #cluster                            -- not support st_clusterintersecting function
 #concave_hull                       -- not support st_concavehull function
 #ctors                              -- not support st_makeline function 
-#flatgeobuf                         -- not support st_asflatgeobuf function 
-#in_flatgeobuf                      -- not support st_asflatgeobuf function 
 #long_xact                          -- openGauss not support EnableLongTransactions()，DisableLongTransactions() function
 #lwgeom_regress                     -- not support st_collect function
-#out_flatgeobuf                     -- not support st_asflatgeobuf function 
 #polygonize                         -- not support st_polygonize function 
 #regress_proj_4890                  -- not support st_collect function
 #temporal_knn                       -- not support st_makeline function 
@@ -52,10 +50,7 @@ RUNTESTFLAGS_INTERNAL += \
 TESTS_REMAIN += \
 	$(topsrcdir)/regress/core/cluster \
 	$(topsrcdir)/regress/core/concave_hull\
-	$(topsrcdir)/regress/core/flatgeobuf \
-	$(topsrcdir)/regress/core/in_flatgeobuf \
 	$(topsrcdir)/regress/core/long_xact \
-	$(topsrcdir)/regress/core/out_flatgeobuf \
 	$(topsrcdir)/regress/core/typmod \
 	$(topsrcdir)/regress/core/clean \
 	$(topsrcdir)/regress/core/regress_brin_index \
@@ -164,6 +159,14 @@ TESTS += \
 	$(topsrcdir)/regress/core/wrapx \
 	$(topsrcdir)/regress/core/misc \
 	$(topsrcdir)/regress/core/vector_pyramid
+
+# The single-node openGauss 5.0+ whitelist allows internal FlatGeobuf state.
+ifeq ($(shell expr "$(POSTGIS_GSSQL_VERSION)" ">=" 500),1)
+	TESTS += \
+		$(topsrcdir)/regress/core/flatgeobuf \
+		$(topsrcdir)/regress/core/in_flatgeobuf \
+		$(topsrcdir)/regress/core/out_flatgeobuf
+endif
 
 # Slow slow tests
 TESTS_SLOW = \
