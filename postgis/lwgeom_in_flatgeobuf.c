@@ -89,7 +89,7 @@ Datum pgis_tablefromflatgeobuf(PG_FUNCTION_ARGS)
 
 	if (PG_ARGISNULL(0))
 		PG_RETURN_NULL();
-	if (PG_ARGISNULL(1))
+	if (PG_ARGISNULL(1) || PG_ARGISNULL(2))
 		PG_RETURN_NULL();
 
 	schema_input = PG_GETARG_TEXT_P(0);
@@ -181,6 +181,11 @@ Datum pgis_fromflatgeobuf(PG_FUNCTION_ARGS)
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("function returning record called in context "
 							"that cannot accept type record")));
+
+		if (PG_ARGISNULL(1)) {
+			MemoryContextSwitchTo(oldcontext);
+			SRF_RETURN_DONE(funcctx);
+		}
 
 		data = PG_GETARG_BYTEA_PP(1);
 
