@@ -27,6 +27,7 @@
 #include "geometrywriter.h"
 #include "geometryreader.h"
 #include "packedrtree.h"
+#include <exception>
 
 using namespace flatbuffers;
 using namespace FlatGeobuf;
@@ -40,6 +41,26 @@ struct FeatureItem : FlatGeobuf::Item {
     uoffset_t size;
     uint64_t offset;
 };
+
+/* Check the actual input before the size prefix or FlatBuffers is read. */
+static uoffset_t checked_buffer_size(const ctx *ctx)
+{
+    if (ctx->offset > ctx->size) {
+        lwerror("flatgeobuf: read past end of input");
+        return 0;
+    }
+    const uint64_t remaining = ctx->size - ctx->offset;
+    if (remaining < sizeof(uoffset_t)) {
+        lwerror("flatgeobuf: truncated size prefix");
+        return 0;
+    }
+    const auto size = flatbuffers::GetPrefixedSize(ctx->buf + ctx->offset);
+    if (size > remaining - sizeof(uoffset_t)) {
+        lwerror("flatgeobuf: size prefix exceeds remaining input");
+        return 0;
+    }
+    return size;
+}
 
 int flatgeobuf_encode_header(ctx *ctx)
 {
@@ -96,8 +117,8 @@ int flatgeobuf_encode_header(ctx *ctx)
 
     LWDEBUGF(2, "header size %d (with size prefix)", size);
 
-    Verifier verifier(buffer, size - sizeof(uoffset_t));
-    if (VerifySizePrefixedHeaderBuffer(verifier)) {
+    Verifier verifier(buffer, size);
+    if (!VerifySizePrefixedHeaderBuffer(verifier)) {
         lwerror("buffer did not pass verification");
         return -1;
     }
@@ -140,8 +161,8 @@ int flatgeobuf_encode_feature(ctx *ctx)
 
     LWDEBUGF(3, "encode_feature size %ld", size);
 
-    Verifier verifier(buffer, size - sizeof(uoffset_t));
-    if (VerifySizePrefixedFeatureBuffer(verifier)) {
+    Verifier verifier(buffer, size);
+    if (!VerifySizePrefixedFeatureBuffer(verifier)) {
         lwerror("buffer did not pass verification");
         return -1;
     }
@@ -230,11 +251,11 @@ void flatgeobuf_create_index(ctx *ctx)
 int flatgeobuf_decode_feature(ctx *ctx)
 {
     LWDEBUGF(2, "reading size prefix at %ld", ctx->offset);
-    auto size = flatbuffers::GetPrefixedSize(ctx->buf + ctx->offset);
+    auto size = checked_buffer_size(ctx);
 	LWDEBUGF(2, "size is %ld (without size prefix)", size);
 
-    Verifier verifier(ctx->buf + ctx->offset, size);
-	if (VerifySizePrefixedFeatureBuffer(verifier)) {
+    Verifier verifier(ctx->buf + ctx->offset, (size_t)size + sizeof(uoffset_t));
+	if (!VerifySizePrefixedFeatureBuffer(verifier)) {
         lwerror("buffer did not pass verification");
         return -1;
     }
@@ -268,11 +289,11 @@ int flatgeobuf_decode_feature(ctx *ctx)
 int flatgeobuf_decode_header(ctx *ctx)
 {
     LWDEBUGF(2, "reading size prefix at %ld", ctx->offset);
-    auto size = flatbuffers::GetPrefixedSize(ctx->buf + ctx->offset);
+    auto size = checked_buffer_size(ctx);
 	LWDEBUGF(2, "size is %ld (without size prefix)", size);
 
-    Verifier verifier(ctx->buf + ctx->offset, size);
-	if (VerifySizePrefixedHeaderBuffer(verifier)) {
+    Verifier verifier(ctx->buf + ctx->offset, (size_t)size + sizeof(uoffset_t));
+	if (!VerifySizePrefixedHeaderBuffer(verifier)) {
         lwerror("buffer did not pass verification");
         return -1;
     }
@@ -296,12 +317,20 @@ int flatgeobuf_decode_header(ctx *ctx)
     auto columns = header->columns();
     if (columns != nullptr) {
         auto size = columns->size();
+        if (size > UINT16_MAX) {
+            lwerror("flatgeobuf: too many columns");
+            return -1;
+        }
         ctx->columns = (flatgeobuf_column **) lwalloc(sizeof(flatgeobuf_column *) * size);
         ctx->columns_size = size;
         for (uint32_t i = 0; i < size; i++) {
             auto column = columns->Get(i);
             ctx->columns[i] = (flatgeobuf_column *) lwalloc(sizeof(flatgeobuf_column));
             memset(ctx->columns[i], 0, sizeof(flatgeobuf_column));
+            if (column->name() == nullptr) {
+                lwerror("flatgeobuf: missing column name");
+                return -1;
+            }
             ctx->columns[i]->name = column->name()->c_str();
             ctx->columns[i]->type = (uint8_t) column->type();
         }
@@ -311,7 +340,17 @@ int flatgeobuf_decode_header(ctx *ctx)
 	LWDEBUGF(2, "ctx->columns_len: %d", ctx->columns_size);
 
     if (ctx->index_node_size > 0 && ctx->features_count > 0) {
-        auto treeSize = PackedRTree::size(ctx->features_count, ctx->index_node_size);
+        uint64_t treeSize;
+        try {
+            treeSize = PackedRTree::size(ctx->features_count, ctx->index_node_size);
+        } catch (const std::exception &e) {
+            lwerror("flatgeobuf: invalid packed rtree metadata: %s", e.what());
+            return -1;
+        }
+        if (treeSize > ctx->size - ctx->offset) {
+            lwerror("flatgeobuf: packed rtree exceeds remaining input");
+            return -1;
+        }
         LWDEBUGF(2, "Adding tree size %ld to offset", treeSize);
         ctx->offset += treeSize;
     }

@@ -158,6 +158,43 @@ select 'E1', id, bool_1, ST_AsText(geom), bool_2 from ST_FromFlatGeobuf(null::fl
     ) q)
 );
 
+-- Explicit geometry name, with the geometry between property columns.
+select 'E2', id, bool_1, ST_AsText(geom), bool_2 from ST_FromFlatGeobuf(null::flatgeobuf_e1, (
+    select ST_AsFlatGeobuf(q, false, 'chosen_geom') from (select
+        false::boolean as bool_1,
+        'POINT (5 6)'::geometry as chosen_geom,
+        true::boolean as bool_2
+    ) q)
+);
+
+-- Indexed features may be reordered; compare geometry and attributes in a
+-- stable order rather than depending on the decoder's assigned feature IDs.
+select 'E3', bool_1, ST_AsText(geom), bool_2 from ST_FromFlatGeobuf(null::flatgeobuf_e1, (
+    select ST_AsFlatGeobuf(q, true, 'chosen_geom') from (values
+        (true, 'SRID=4326;POINT (1 2)'::geometry, false),
+        (false, 'SRID=4326;POINT (3 4)'::geometry, true)
+    ) q(bool_1, chosen_geom, bool_2))
+) order by ST_AsText(geom);
+
+CREATE TYPE flatgeobuf_text_row AS (id integer, geom geometry, val text);
+select 'A_NULL', geom IS NULL, val IS NULL from ST_FromFlatGeobuf(null::flatgeobuf_text_row, (
+    select ST_AsFlatGeobuf(q) from (select null::geometry, null::text as val) q)
+);
+
+-- Cross the encoder's initial 4 KiB property buffer and preserve every byte.
+select 'A_LONG', length(val), val = repeat('abc', 2048) from ST_FromFlatGeobuf(null::flatgeobuf_text_row, (
+    select ST_AsFlatGeobuf(q) from (select null::geometry, repeat('abc', 2048) as val) q)
+);
+
+select 'A_UTF8', val = 'FlatGeobuf属性' from ST_FromFlatGeobuf(null::flatgeobuf_text_row, (
+    select ST_AsFlatGeobuf(q) from (select null::geometry, 'FlatGeobuf属性'::text as val) q)
+);
+
+select 'EMPTY_AGG', ST_AsFlatGeobuf(q) IS NULL from (
+    select null::geometry where false
+) q;
+DROP TYPE flatgeobuf_text_row;
+
 drop table if exists public.flatgeobuf_t1;
 drop table if exists public.flatgeobuf_a1;
 drop table if exists public.flatgeobuf_e1;

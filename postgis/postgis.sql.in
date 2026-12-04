@@ -5224,44 +5224,33 @@ CREATE OR REPLACE FUNCTION pgis_asflatgeobuf_finalfn(internal)
 	LANGUAGE 'c' IMMUTABLE _PARALLEL
 	_COST_MEDIUM;
 
+-- openGauss 5.0.0+ single-node kernels allow ST_AsFlatGeobuf to use an
+-- internal transition state. Older kernels reject these aggregates.
+#if POSTGIS_GSSQL_VERSION >= 500
 -- Availability: 3.2.0
--- CREATE AGGREGATE ST_AsFlatGeobuf(anyelement)
--- (
--- 	sfunc = pgis_asflatgeobuf_transfn,
--- 	stype = internal,
--- #if POSTGIS_PGSQL_VERSION >= 96
--- 	parallel = safe,
--- #endif
--- 	finalfunc = pgis_asflatgeobuf_finalfn
--- #if POSTGIS_PGSQL_VERSION >= 110
--- 	,finalfunc_modify = read_write
--- #endif
--- );
-
--- -- Availability: 3.2.0
--- CREATE AGGREGATE ST_AsFlatGeobuf(anyelement, bool)
--- (
--- 	sfunc = pgis_asflatgeobuf_transfn,
--- 	stype = internal,
--- #if POSTGIS_PGSQL_VERSION >= 96
--- 	parallel = safe,
--- #endif
--- 	finalfunc = pgis_asflatgeobuf_finalfn
--- #if POSTGIS_PGSQL_VERSION >= 110
--- 	,finalfunc_modify = read_write
--- #endif
--- );
+CREATE AGGREGATE ST_AsFlatGeobuf(anyelement)
+(
+	sfunc = pgis_asflatgeobuf_transfn,
+	stype = internal,
+	finalfunc = pgis_asflatgeobuf_finalfn
+);
 
 -- Availability: 3.2.0
--- CREATE AGGREGATE ST_AsFlatGeobuf(anyelement, bool, text)
--- (
--- 	sfunc = pgis_asflatgeobuf_transfn,
--- 	stype = internal,
--- #if POSTGIS_PGSQL_VERSION >= 96
--- 	parallel = safe,
--- #endif
--- 	finalfunc = pgis_asflatgeobuf_finalfn
--- );
+CREATE AGGREGATE ST_AsFlatGeobuf(anyelement, bool)
+(
+	sfunc = pgis_asflatgeobuf_transfn,
+	stype = internal,
+	finalfunc = pgis_asflatgeobuf_finalfn
+);
+
+-- Availability: 3.2.0
+CREATE AGGREGATE ST_AsFlatGeobuf(anyelement, bool, text)
+(
+	sfunc = pgis_asflatgeobuf_transfn,
+	stype = internal,
+	finalfunc = pgis_asflatgeobuf_finalfn
+);
+#endif
 
 -----------------------------------------------------------------------
 -- FLATGEOBUF INPUT

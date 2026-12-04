@@ -98,6 +98,7 @@ LWLINE *GeometryReader::readLineString()
 LWMLINE *GeometryReader::readMultiLineString()
 {
     auto ends = m_geometry->ends();
+    const uint32_t totalPoints = m_length;
 
     uint32_t ngeoms = 1;
     if (ends != nullptr && ends->size() > 1)
@@ -107,6 +108,8 @@ LWMLINE *GeometryReader::readMultiLineString()
     if (ngeoms > 1) {
         for (uint32_t i = 0; i < ngeoms; i++) {
 			const auto e = ends->Get(i);
+			if (e < m_offset || e > totalPoints)
+			    lwerror("flatgeobuf: invalid geometry ends");
 			m_length = e - m_offset;
 			POINTARRAY *pa = readPA();
 			lwmline_add_lwline(lwmline, lwline_construct(0, NULL, pa));
@@ -123,6 +126,7 @@ LWMLINE *GeometryReader::readMultiLineString()
 LWPOLY *GeometryReader::readPolygon()
 {
     const auto ends = m_geometry->ends();
+    const uint32_t totalPoints = m_length;
 
     uint32_t nrings = 1;
     if (ends != nullptr && ends->size() > 1)
@@ -132,6 +136,8 @@ LWPOLY *GeometryReader::readPolygon()
     if (nrings > 1) {
         for (uint32_t i = 0; i < nrings; i++) {
             const auto e = ends->Get(i);
+            if (e < m_offset || e > totalPoints)
+                lwerror("flatgeobuf: invalid geometry ends");
             m_length = e - m_offset;
             ppa[i] = readPA();
             m_offset = e;
@@ -146,6 +152,8 @@ LWPOLY *GeometryReader::readPolygon()
 LWMPOLY *GeometryReader::readMultiPolygon()
 {
     auto parts = m_geometry->parts();
+    if (parts == nullptr)
+        lwerror("flatgeobuf: missing geometry parts");
     auto *mp = lwmpoly_construct_empty(0, m_has_z, m_has_m);
     for (uoffset_t i = 0; i < parts->size(); i++) {
         GeometryReader reader { parts->Get(i), GeometryType::Polygon, m_has_z, m_has_m };
@@ -158,6 +166,8 @@ LWMPOLY *GeometryReader::readMultiPolygon()
 LWCOLLECTION *GeometryReader::readGeometryCollection()
 {
     auto parts = m_geometry->parts();
+    if (parts == nullptr)
+        lwerror("flatgeobuf: missing geometry parts");
     auto *gc = lwcollection_construct_empty(COLLECTIONTYPE, 0, m_has_z, m_has_m);
     for (uoffset_t i = 0; i < parts->size(); i++) {
         auto part = parts->Get(i);
@@ -184,8 +194,16 @@ LWGEOM *GeometryReader::read()
 
     // if not nested must have geometry data
     const auto pXy = m_geometry->xy();
+    if (pXy == nullptr)
+        lwerror("flatgeobuf: missing geometry coordinates");
     const auto xySize = pXy->size();
+    if (xySize % 2 != 0)
+        lwerror("flatgeobuf: invalid xy coordinate count");
     m_length = xySize / 2;
+    if (m_has_z && (m_geometry->z() == nullptr || m_geometry->z()->size() < m_length))
+        lwerror("flatgeobuf: invalid z coordinate count");
+    if (m_has_m && (m_geometry->m() == nullptr || m_geometry->m()->size() < m_length))
+        lwerror("flatgeobuf: invalid m coordinate count");
 
     switch (m_geometry_type) {
         case GeometryType::Point: return (LWGEOM *) readPoint();

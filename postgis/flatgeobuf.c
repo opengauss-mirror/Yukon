@@ -271,8 +271,13 @@ static void encode_properties(flatgeobuf_agg_ctx *ctx)
 
 void flatgeobuf_check_magicbytes(struct flatgeobuf_decode_ctx *ctx)
 {
-	uint8_t *buf = ctx->ctx->buf + ctx->ctx->offset;
+	uint8_t *buf;
 	uint32_t i;
+
+	if (ctx->ctx->offset > ctx->ctx->size ||
+		FLATGEOBUF_MAGICBYTES_SIZE > ctx->ctx->size - ctx->ctx->offset)
+		elog(ERROR, "Data is not FlatGeobuf");
+	buf = ctx->ctx->buf + ctx->ctx->offset;
 
 	for (i = 0; i < FLATGEOBUF_MAGICBYTES_SIZE / 2; i++)
 		if (buf[i] != flatgeobuf_magicbytes[i])
@@ -282,7 +287,8 @@ void flatgeobuf_check_magicbytes(struct flatgeobuf_decode_ctx *ctx)
 
 static void decode_properties(struct flatgeobuf_decode_ctx *ctx, Datum *values, bool *isnull)
 {
-	uint16_t i, ci;
+	uint16_t i;
+	uint32_t ci;
 	flatgeobuf_column *column;
 	uint8_t type;
 	uint32_t offset = 0;
@@ -295,13 +301,13 @@ static void decode_properties(struct flatgeobuf_decode_ctx *ctx, Datum *values, 
 
 	if (size > 0 && size < (sizeof(uint16_t) + sizeof(uint8_t)))
 		elog(ERROR, "flatgeobuf: decode_properties: Unexpected properties data size %d", size);
-	while (offset + 1 < size) {
-		if (offset + sizeof(uint16_t) > size)
+	while (offset < size) {
+		if (size - offset < sizeof(uint16_t))
 			elog(ERROR, "flatgeobuf: decode_properties: Unexpected offset %d", offset);
 		memcpy(&i, data + offset, sizeof(uint16_t));
 		ci = i + 2;
 		offset += sizeof(uint16_t);
-		if (i >= ctx->ctx->columns_size)
+		if (i >= ctx->ctx->columns_size || ci >= (uint32_t)ctx->tupdesc->natts)
 			elog(ERROR, "flatgeobuf: decode_properties: Column index %hu out of range", i);
 		column = ctx->ctx->columns[i];
 		type = column->type;
@@ -309,7 +315,7 @@ static void decode_properties(struct flatgeobuf_decode_ctx *ctx, Datum *values, 
 		switch (type) {
 		case flatgeobuf_column_type_bool: {
 			uint8_t value;
-			if (offset + sizeof(uint8_t) > size)
+			if (size - offset < sizeof(uint8_t))
 				elog(ERROR, "flatgeobuf: decode_properties: Invalid size for bool value");
 			memcpy(&value, data + offset, sizeof(uint8_t));
 			values[ci] = BoolGetDatum(value);
@@ -318,7 +324,7 @@ static void decode_properties(struct flatgeobuf_decode_ctx *ctx, Datum *values, 
 		}
 		case flatgeobuf_column_type_byte: {
 			int8_t value;
-			if (offset + sizeof(int8_t) > size)
+			if (size - offset < sizeof(int8_t))
 				elog(ERROR, "flatgeobuf: decode_properties: Invalid size for byte value");
 			memcpy(&value, data + offset, sizeof(int8_t));
 			values[ci] = Int8GetDatum(value);
@@ -327,7 +333,7 @@ static void decode_properties(struct flatgeobuf_decode_ctx *ctx, Datum *values, 
 		}
 		case flatgeobuf_column_type_ubyte: {
 			uint8_t value;
-			if (offset + sizeof(uint8_t) > size)
+			if (size - offset < sizeof(uint8_t))
 				elog(ERROR, "flatgeobuf: decode_properties: Invalid size for ubyte value");
 			memcpy(&value, data + offset, sizeof(uint8_t));
 			values[ci] = UInt8GetDatum(value);
@@ -336,7 +342,7 @@ static void decode_properties(struct flatgeobuf_decode_ctx *ctx, Datum *values, 
 		}
 		case flatgeobuf_column_type_short: {
 			int16_t value;
-			if (offset + sizeof(int16_t) > size)
+			if (size - offset < sizeof(int16_t))
 				elog(ERROR, "flatgeobuf: decode_properties: Invalid size for short value");
 			memcpy(&value, data + offset, sizeof(int16_t));
 			values[ci] = Int16GetDatum(value);
@@ -345,7 +351,7 @@ static void decode_properties(struct flatgeobuf_decode_ctx *ctx, Datum *values, 
 		}
 		case flatgeobuf_column_type_ushort: {
 			uint16_t value;
-			if (offset + sizeof(uint16_t) > size)
+			if (size - offset < sizeof(uint16_t))
 				elog(ERROR, "flatgeobuf: decode_properties: Invalid size for ushort value");
 			memcpy(&value, data + offset, sizeof(uint16_t));
 			values[ci] = UInt16GetDatum(value);
@@ -354,7 +360,7 @@ static void decode_properties(struct flatgeobuf_decode_ctx *ctx, Datum *values, 
 		}
 		case flatgeobuf_column_type_int: {
 			int32_t value;
-			if (offset + sizeof(int32_t) > size)
+			if (size - offset < sizeof(int32_t))
 				elog(ERROR, "flatgeobuf: decode_properties: Invalid size for int value");
 			memcpy(&value, data + offset, sizeof(int32_t));
 			values[ci] = Int32GetDatum(value);
@@ -363,7 +369,7 @@ static void decode_properties(struct flatgeobuf_decode_ctx *ctx, Datum *values, 
 		}
 		case flatgeobuf_column_type_uint: {
 			uint32_t value;
-			if (offset + sizeof(uint32_t) > size)
+			if (size - offset < sizeof(uint32_t))
 				elog(ERROR, "flatgeobuf: decode_properties: Invalid size for uint value");
 			memcpy(&value, data + offset, sizeof(uint32_t));
 			values[ci] = UInt32GetDatum(value);
@@ -372,7 +378,7 @@ static void decode_properties(struct flatgeobuf_decode_ctx *ctx, Datum *values, 
 		}
 		case flatgeobuf_column_type_long: {
 			int64_t value;
-			if (offset + sizeof(int64_t) > size)
+			if (size - offset < sizeof(int64_t))
 				elog(ERROR, "flatgeobuf: decode_properties: Invalid size for long value");
 			memcpy(&value, data + offset, sizeof(int64_t));
 			values[ci] = Int64GetDatum(value);
@@ -381,7 +387,7 @@ static void decode_properties(struct flatgeobuf_decode_ctx *ctx, Datum *values, 
 		}
 		case flatgeobuf_column_type_ulong: {
 			uint64_t value;
-			if (offset + sizeof(uint64_t) > size)
+			if (size - offset < sizeof(uint64_t))
 				elog(ERROR, "flatgeobuf: decode_properties: Invalid size for ulong value");
 			memcpy(&value, data + offset, sizeof(uint64_t));
 			values[ci] = UInt64GetDatum(value);
@@ -390,7 +396,7 @@ static void decode_properties(struct flatgeobuf_decode_ctx *ctx, Datum *values, 
 		}
 		case flatgeobuf_column_type_float: {
 			float value;
-			if (offset + sizeof(float) > size)
+			if (size - offset < sizeof(float))
 				elog(ERROR, "flatgeobuf: decode_properties: Invalid size for float value");
 			memcpy(&value, data + offset, sizeof(float));
 			values[ci] = Float4GetDatum(value);
@@ -399,7 +405,7 @@ static void decode_properties(struct flatgeobuf_decode_ctx *ctx, Datum *values, 
 		}
 		case flatgeobuf_column_type_double: {
 			double value;
-			if (offset + sizeof(double) > size)
+			if (size - offset < sizeof(double))
 				elog(ERROR, "flatgeobuf: decode_properties: Invalid size for double value");
 			memcpy(&value, data + offset, sizeof(double));
 			values[ci] = Float8GetDatum(value);
@@ -408,10 +414,12 @@ static void decode_properties(struct flatgeobuf_decode_ctx *ctx, Datum *values, 
 		}
 		case flatgeobuf_column_type_string: {
 			uint32_t len;
-			if (offset + sizeof(len) > size)
+			if (size - offset < sizeof(len))
 				elog(ERROR, "flatgeobuf: decode_properties: Invalid size for string value");
 			memcpy(&len, data + offset, sizeof(uint32_t));
 			offset += sizeof(len);
+			if (len > size - offset)
+				elog(ERROR, "flatgeobuf: decode_properties: string length exceeds buffer");
 			values[ci] = PointerGetDatum(cstring_to_text_with_len((const char *) data + offset, len));
 			offset += len;
 			break;
@@ -428,11 +436,13 @@ static void decode_properties(struct flatgeobuf_decode_ctx *ctx, Datum *values, 
 			fsec_t fsec;
 			int tzp;
 			TimestampTz dttz;
-			if (offset + sizeof(len) > size)
-				elog(ERROR, "flatgeobuf: decode_properties: Invalid size for string value");
+			if (size - offset < sizeof(len))
+				elog(ERROR, "flatgeobuf: decode_properties: Invalid size for datetime value");
 			memcpy(&len, data + offset, sizeof(uint32_t));
 			offset += sizeof(len);
-			buf = (char*)palloc0(len + 1);
+			if (len > size - offset)
+				elog(ERROR, "flatgeobuf: decode_properties: datetime length exceeds buffer");
+			buf = (char*)palloc0((Size)len + 1);
 			memcpy(buf, (const char *) data + offset, len);
 			ParseDateTime((const char *) buf, workbuf, sizeof(workbuf), field, ftype, MAXDATEFIELDS, &nf);
 			DecodeDateTime(field, ftype, nf, &dtype, tm, &fsec, &tzp);
@@ -443,7 +453,7 @@ static void decode_properties(struct flatgeobuf_decode_ctx *ctx, Datum *values, 
 		}
 		// TODO: find out how to handle string to jsonb Datum
 		// case FlatGeobuf_ColumnType_Json:
-		// 	if (offset + sizeof(len) > size)
+		// 	if (size - offset < sizeof(len))
 		// 		elog(ERROR, "flatgeobuf: decode_properties: Invalid size for json value");
 		// 	len = *((uint32_t *)(data + offset));
 		// 	offset += sizeof(len);
@@ -462,8 +472,13 @@ void flatgeobuf_decode_row(struct flatgeobuf_decode_ctx *ctx)
 	HeapTuple heapTuple;
 	uint32_t natts = ctx->tupdesc->natts;
 
-	Datum *values = (Datum*)palloc0(natts * sizeof(Datum *));
-	bool *isnull = (bool*)palloc0(natts * sizeof(bool *));
+	if (natts < 2)
+		elog(ERROR, "flatgeobuf: target row must have id and geometry columns");
+
+	Datum *values = (Datum*)palloc0(natts * sizeof(Datum));
+	bool *isnull = (bool*)palloc(natts * sizeof(bool));
+	memset(isnull, true, natts * sizeof(bool));
+	isnull[0] = false;
 
 	values[0] = Int32GetDatum(ctx->fid);
 
@@ -472,6 +487,7 @@ void flatgeobuf_decode_row(struct flatgeobuf_decode_ctx *ctx)
 
 	if (ctx->ctx->lwgeom != NULL) {
 		values[1] = PointerGetDatum(geometry_serialize(ctx->ctx->lwgeom));
+		isnull[1] = false;
 	} else {
 		POSTGIS_DEBUG(3, "geometry is null");
 		isnull[1] = true;
@@ -486,6 +502,8 @@ void flatgeobuf_decode_row(struct flatgeobuf_decode_ctx *ctx)
 
 	POSTGIS_DEBUGF(3, "fid now %d", ctx->fid);
 
+	if (ctx->ctx->offset > ctx->ctx->size)
+		elog(ERROR, "flatgeobuf_decode_row: read past end of input");
 	if (ctx->ctx->offset == ctx->ctx->size) {
 		POSTGIS_DEBUGF(3, "reached end at %ld", ctx->ctx->offset);
 		ctx->done = true;
