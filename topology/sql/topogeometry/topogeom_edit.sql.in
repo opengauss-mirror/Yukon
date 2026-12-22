@@ -32,8 +32,8 @@ BEGIN
       INTO STRICT toponame WHERE id = topology_id(tg);
   EXCEPTION
     WHEN NO_DATA_FOUND THEN
-      RAISE EXCEPTION 'No topology with name "%" in topology.topology',
-        atopology;
+      RAISE EXCEPTION 'No topology with id "%" in topology.topology',
+        topology_id(tg);
   END;
 
   -- Insert new element
@@ -76,8 +76,8 @@ BEGIN
       INTO STRICT toponame WHERE id = topology_id(tg);
   EXCEPTION
     WHEN NO_DATA_FOUND THEN
-      RAISE EXCEPTION 'No topology with name "%" in topology.topology',
-        atopology;
+      RAISE EXCEPTION 'No topology with id "%" in topology.topology',
+        topology_id(tg);
   END;
 
   -- Delete the element
@@ -145,12 +145,12 @@ BEGIN
 
   -- Check simple/hierarchical compatibility
   IF srcLayer.child_id IS NULL THEN
-    IF srcLayer.child_id IS NOT NULL THEN
-      RAISE EXCEPTION 'Cannot add components of hierarchical TopoGeometry to a non-hierarchical TopoGeometry';
+    IF tgtLayer.child_id IS NOT NULL THEN
+      RAISE EXCEPTION 'Cannot add components of non-hierarchical TopoGeometry to a hierarchical TopoGeometry';
     END IF;
   ELSIF tgtLayer.child_id IS NULL THEN
-      RAISE EXCEPTION 'Cannot add components of non-hierarchical TopoGeometry to a hierarchical TopoGeometry';
-  ELSIF tgtLayer.child_id != srcLayer.childId THEN
+      RAISE EXCEPTION 'Cannot add components of hierarchical TopoGeometry to a non-hierarchical TopoGeometry';
+  ELSIF tgtLayer.child_id != srcLayer.child_id THEN
       RAISE EXCEPTION 'Cannot add components of hierarchical TopoGeometry to a hierarchical TopoGeometry based on different layer';
   END IF;
 

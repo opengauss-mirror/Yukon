@@ -31,7 +31,7 @@ DECLARE
   faces int;
 BEGIN
 
-  sql := 'SELECT (st_dump(st_polygonize(geom))).geom from '
+  sql := 'SELECT (public.st_dump(public.st_polygonize(geom))).geom from '
          || quote_ident(toponame) || '.edge_data';
 
   faces = 0;

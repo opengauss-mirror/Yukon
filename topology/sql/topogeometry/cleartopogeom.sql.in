@@ -24,12 +24,16 @@ DECLARE
 BEGIN
 
   -- Get topology information
-  SELECT id, name FROM topology.topology
-    INTO topology_info
-    WHERE id = topology_id(tg);
-  IF NOT FOUND THEN
+  BEGIN
+    SELECT id, name FROM topology.topology
+      INTO topology_info
+      WHERE id = topology_id(tg);
+    IF NOT FOUND THEN
       RAISE EXCEPTION 'No topology with id "%" in topology.topology', topology_id(tg);
-  END IF;
+    END IF;
+  EXCEPTION WHEN NO_DATA_FOUND THEN
+      RAISE EXCEPTION 'No topology with id "%" in topology.topology', topology_id(tg);
+  END;
 
   -- Clear the TopoGeometry contents
   sql := 'DELETE FROM ' || quote_ident(topology_info.name)

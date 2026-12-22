@@ -136,7 +136,7 @@ BEGIN
       END IF;
 
       ret = ret || ' Deploy: ';
-      IF rec.feature_column != '' THEN
+      IF COALESCE(length(rec.feature_column), 0) > 0 THEN
         ret = ret || quote_ident(rec.schema_name) || '.'
                   || quote_ident(rec.table_name) || '.'
                   || quote_ident(rec.feature_column);

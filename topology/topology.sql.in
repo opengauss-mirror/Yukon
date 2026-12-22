@@ -197,6 +197,21 @@ COMMENT ON SCHEMA topology IS 'PostGIS Topology schema';
 -- upgrading in the best case.
 BEGIN;
 
+-- Guard installation layout: postgis_topology requires PostGIS core types
+-- and functions in schema "public" (relocatable = false).
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_type t
+    JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+    WHERE n.nspname = 'public' AND t.typname = 'geometry'
+  ) THEN
+    RAISE EXCEPTION 'postgis_topology requires the postgis extension to be installed in schema "public"';
+  END IF;
+END
+$$;
+
 --={ ----------------------------------------------------------------
 --  POSTGIS-SPECIFIC block
 --
@@ -264,8 +279,12 @@ BEGIN
   END LOOP;
 
   -- Get topology name
-  SELECT name FROM topology.topology INTO toponame
-    WHERE id = OLD.topology_id;
+  BEGIN
+    SELECT name FROM topology.topology INTO toponame
+      WHERE id = OLD.topology_id;
+  EXCEPTION WHEN NO_DATA_FOUND THEN
+    toponame := NULL;
+  END;
 
   IF toponame IS NULL THEN
     RAISE NOTICE 'Could not find name of topology with id %',
@@ -306,7 +325,7 @@ CREATE TABLE topology.layer (
   layer_id integer NOT NULL,
   schema_name VARCHAR NOT NULL,
   table_name VARCHAR NOT NULL,
-  feature_column VARCHAR NOT NULL,
+  feature_column VARCHAR,
   feature_type integer NOT NULL,
   level INTEGER NOT NULL DEFAULT 0,
   child_id INTEGER DEFAULT NULL,
@@ -557,10 +576,14 @@ DECLARE
 BEGIN
 
   -- Get topology id
-  SELECT id INTO topoid
-    FROM topology.topology WHERE name = toponame;
+  BEGIN
+    SELECT id INTO topoid
+      FROM topology.topology WHERE name = toponame;
+  EXCEPTION WHEN NO_DATA_FOUND THEN
+    topoid := NULL;
+  END;
 
-  IF NOT FOUND THEN
+  IF topoid IS NULL THEN
     RAISE EXCEPTION 'Topology % does not exist', quote_literal(toponame);
   END IF;
 
@@ -588,10 +611,14 @@ BEGIN
   -- See if child id exists and extract its level
   --
   IF child IS NOT NULL THEN
-    SELECT level + 1 FROM topology.layer
-      WHERE layer_id = child
-        AND topology_id = topoid
-      INTO newlevel;
+    BEGIN
+      SELECT level + 1 FROM topology.layer
+        WHERE layer_id = child
+          AND topology_id = topoid
+        INTO newlevel;
+    EXCEPTION WHEN NO_DATA_FOUND THEN
+      newlevel := NULL;
+    END;
     IF newlevel IS NULL THEN
       RAISE EXCEPTION 'Child layer % does not exist in topology "%"', child, toponame;
     END IF;
@@ -731,7 +758,7 @@ BEGIN
        ' WHERE l.topology_id = t.id'
        ' AND l.schema_name = ' || quote_literal(schema)
     || ' AND l.table_name = ' || quote_literal(tbl)
-    || ' AND l.feature_column = ' || quote_literal(col)
+    || ' AND l.feature_column IS NOT DISTINCT FROM ' || quote_nullable(col)
   LOOP
     ok = true;
     lyrinfo = rec;
@@ -788,7 +815,7 @@ BEGIN
 
 
   result = 'Layer ' || lyrinfo.layer_id || ' ('
-    || schema || '.' || tbl || '.' || col
+    || schema || '.' || tbl || '.' || COALESCE(col, '')
     || ') dropped';
 
   RETURN result;
@@ -894,10 +921,14 @@ BEGIN
   END IF;
 
   -- Get topology id into return TopoGeometry
-  SELECT id INTO ret.topology_id
-    FROM topology.topology WHERE name = toponame;
+  BEGIN
+    SELECT id INTO ret.topology_id
+      FROM topology.topology WHERE name = toponame;
+  EXCEPTION WHEN NO_DATA_FOUND THEN
+    ret.topology_id := NULL;
+  END;
 
-  IF NOT FOUND THEN
+  IF ret.topology_id IS NULL THEN
     RAISE EXCEPTION 'Topology % does not exist', quote_literal(toponame);
   END IF;
 
@@ -1012,8 +1043,12 @@ $$
 DECLARE
   ret varchar;
 BEGIN
-        SELECT name FROM topology.topology into ret
-                WHERE id = topoid;
+        BEGIN
+          SELECT name FROM topology.topology into ret
+                  WHERE id = topoid;
+        EXCEPTION WHEN NO_DATA_FOUND THEN
+          ret := NULL;
+        END;
   RETURN ret;
 END
 $$
@@ -1032,10 +1067,14 @@ $$
 DECLARE
   ret integer;
 BEGIN
-  SELECT id INTO ret
-    FROM topology.topology WHERE name = toponame;
+  BEGIN
+    SELECT id INTO ret
+      FROM topology.topology WHERE name = toponame;
+  EXCEPTION WHEN NO_DATA_FOUND THEN
+    ret := NULL;
+  END;
 
-  IF NOT FOUND THEN
+  IF ret IS NULL THEN
     RAISE EXCEPTION 'Topology % does not exist', quote_literal(toponame);
   END IF;
 
@@ -1140,9 +1179,13 @@ DECLARE
 BEGIN
 
   -- Get topology id
-  SELECT id INTO topoid
-    FROM topology.topology WHERE name = toponame;
-  IF NOT FOUND THEN
+  BEGIN
+    SELECT id INTO topoid
+      FROM topology.topology WHERE name = toponame;
+  EXCEPTION WHEN NO_DATA_FOUND THEN
+    topoid := NULL;
+  END;
+  IF topoid IS NULL THEN
     RAISE EXCEPTION 'Topology % does not exist', quote_literal(toponame);
   END IF;
 
@@ -1227,7 +1270,7 @@ AS $BODY$
 DECLARE
   toponame varchar;
   toposrid INT;
-  geom geometry;
+  geom public.geometry;
   elements_count INT;
   rec RECORD;
   plyr RECORD;
@@ -1236,18 +1279,26 @@ DECLARE
 BEGIN
 
   -- Get topology name
-  SELECT name, srid FROM topology.topology
-  WHERE id = topogeom.topology_id
-  INTO toponame, toposrid;
+  BEGIN
+    SELECT name, srid FROM topology.topology
+    WHERE id = topogeom.topology_id
+    INTO toponame, toposrid;
+  EXCEPTION WHEN NO_DATA_FOUND THEN
+    toponame := NULL;
+  END;
   IF toponame IS NULL THEN
     RAISE EXCEPTION 'Invalid TopoGeometry (unexistent topology id %)', topogeom.topology_id;
   END IF;
 
   -- Get layer info
-  SELECT * FROM topology.layer
-    WHERE topology_id = topogeom.topology_id
-    AND layer_id = topogeom.layer_id
-    INTO plyr;
+  BEGIN
+    SELECT * FROM topology.layer
+      WHERE topology_id = topogeom.topology_id
+      AND layer_id = topogeom.layer_id
+      INTO plyr;
+  EXCEPTION WHEN NO_DATA_FOUND THEN
+    plyr := NULL;
+  END;
   IF plyr IS NULL THEN
     RAISE EXCEPTION 'Could not find TopoGeometry layer % in topology %', topogeom.layer_id, topogeom.topology_id;
   END IF;
@@ -1260,14 +1311,18 @@ BEGIN
   IF plyr.level > 0 THEN -- {
 
     -- Get child layer info
-    SELECT * FROM topology.layer WHERE layer_id = plyr.child_id
-      AND topology_id = topogeom.topology_id
-      INTO clyr;
+    BEGIN
+      SELECT * FROM topology.layer WHERE layer_id = plyr.child_id
+        AND topology_id = topogeom.topology_id
+        INTO clyr;
+    EXCEPTION WHEN NO_DATA_FOUND THEN
+      clyr := NULL;
+    END;
     IF clyr IS NULL THEN
       RAISE EXCEPTION 'Invalid layer % in topology % (unexistent child layer %)', topogeom.layer_id, topogeom.topology_id, plyr.child_id;
     END IF;
 
-    sql := 'SELECT st_multi(st_union(topology.Geometry('
+    sql := 'SELECT public.st_multi(public.st_union(topology.Geometry('
       || quote_ident(clyr.feature_column)
       || '))) as geom FROM '
       || quote_ident(clyr.schema_name) || '.'
@@ -1292,8 +1347,8 @@ BEGIN
       $$
 SELECT
   count(element_id),
-  ST_Multi(
-    ST_Union(
+  public.ST_Multi(
+    public.ST_Union(
       topology.ST_GetFaceGeometry(
         %1$L,
         element_id
@@ -1320,7 +1375,7 @@ AND element_type = 3
                 ' casted to geometry with srid %',
                 toposrid,
                 elements_count,
-                ST_Srid(geom)
+                public.ST_Srid(geom)
     ;
 #endif
 
@@ -1329,14 +1384,14 @@ AND element_type = 3
     sql := format(
       $$
 SELECT
-  st_multi(
-    ST_LineMerge(
-      ST_Collect(
+  public.st_multi(
+    public.ST_LineMerge(
+      public.ST_Collect(
         CASE
           WHEN r.element_id > 0 THEN
             e.geom
           ELSE
-            ST_Reverse(e.geom)
+            public.ST_Reverse(e.geom)
         END
       )
     )
@@ -1349,12 +1404,12 @@ AND abs(r.element_id) = e.edge_id
       $$,
       toponame
     );
-    EXECUTE sql USING topogeom INTO geom;
+    EXECUTE sql INTO geom USING topogeom;
 
   ELSIF topogeom.type = 1 THEN -- [multi]point -- }{
 
     sql :=
-      'SELECT st_multi(st_union(n.geom)) as g FROM '
+      'SELECT public.st_multi(public.st_union(n.geom)) as g FROM '
       || quote_ident(toponame) || '.node n, '
       || quote_ident(toponame) || '.relation r '
          ' WHERE r.topogeo_id = ' || topogeom.id
@@ -1365,7 +1420,7 @@ AND abs(r.element_id) = e.edge_id
 
   ELSIF topogeom.type = 4 THEN -- mixed collection -- }{
 
-    sql := 'WITH areas AS ( SELECT ST_Union('
+    sql := 'WITH areas AS ( SELECT public.ST_Union('
          'topology.ST_GetFaceGeometry('
       || quote_literal(toponame) || ','
       || 'element_id)) as g FROM '
@@ -1373,14 +1428,14 @@ AND abs(r.element_id) = e.edge_id
       || '.relation WHERE topogeo_id = '
       || topogeom.id || ' AND layer_id = '
       || topogeom.layer_id || ' AND element_type = 3), '
-         'lines AS ( SELECT ST_LineMerge(ST_Collect(e.geom)) as g FROM '
+         'lines AS ( SELECT public.ST_LineMerge(public.ST_Collect(e.geom)) as g FROM '
       || quote_ident(toponame) || '.edge e, '
       || quote_ident(toponame) || '.relation r '
          ' WHERE r.topogeo_id = ' || topogeom.id
       || ' AND r.layer_id = ' || topogeom.layer_id
       || ' AND r.element_type = 2 '
          ' AND abs(r.element_id) = e.edge_id ), '
-         ' points as ( SELECT st_union(n.geom) as g FROM '
+         ' points as ( SELECT public.st_union(n.geom) as g FROM '
       || quote_ident(toponame) || '.node n, '
       || quote_ident(toponame) || '.relation r '
          ' WHERE r.topogeo_id = ' || topogeom.id
@@ -1389,7 +1444,7 @@ AND abs(r.element_id) = e.edge_id
          ' AND r.element_id = n.node_id ), '
          ' un as ( SELECT g FROM areas UNION ALL SELECT g FROM lines '
          '          UNION ALL SELECT g FROM points ) '
-         'SELECT ST_Multi(ST_Collect(g)) FROM un';
+         'SELECT public.ST_Multi(public.ST_Collect(g)) FROM un';
     EXECUTE sql INTO geom;
 
   ELSE -- }{
@@ -1408,7 +1463,7 @@ AND abs(r.element_id) = e.edge_id
     ELSE
       geom := 'GEOMETRYCOLLECTION EMPTY';
     END IF;
-    geom := ST_SetSRID(geom, toposrid);
+    geom := public.ST_SetSRID(geom, toposrid);
   END IF;
 
   RETURN geom;
@@ -1467,7 +1522,7 @@ BEGIN
 
   -- Add mbr column to the face table
   EXECUTE
-  'SELECT AddGeometryColumn('||quote_literal(atopology)
+  'SELECT public.AddGeometryColumn('||quote_literal(atopology)
   ||',''face'',''mbr'','||quote_literal(srid)
   ||',''POLYGON'',2)'; -- 2d only mbr is good enough
 
@@ -1498,7 +1553,7 @@ BEGIN
 
   -- Add geometry column to the node table
   EXECUTE
-  'SELECT AddGeometryColumn('||quote_literal(atopology)
+  'SELECT public.AddGeometryColumn('||quote_literal(atopology)
   ||',''node'',''geom'','||quote_literal(srid)
   ||',''POINT'',' || ndims || ')';
 
@@ -1554,7 +1609,7 @@ BEGIN
 
   -- Add geometry column to the edge_data table
   EXECUTE
-  'SELECT AddGeometryColumn('||quote_literal(atopology)
+  'SELECT public.AddGeometryColumn('||quote_literal(atopology)
   ||',''edge_data'',''geom'','||quote_literal(srid)
   ||',''LINESTRING'',' || ndims || ')';
 
@@ -1706,7 +1761,7 @@ LANGUAGE 'sql' VOLATILE STRICT;
 --  CreateTopology(name) -- srid = unknown, precision = 0
 CREATE OR REPLACE FUNCTION topology.CreateTopology(varchar)
 RETURNS integer AS
-$$ SELECT topology.CreateTopology($1, ST_SRID('POINT EMPTY'::geometry), 0); $$
+$$ SELECT topology.CreateTopology($1, public.ST_SRID('POINT EMPTY'::public.geometry), 0); $$
 LANGUAGE 'sql' VOLATILE STRICT;
 
 --} CreateTopology
@@ -1725,10 +1780,14 @@ DECLARE
   rec RECORD;
 BEGIN
   -- Get topology id
-  SELECT id INTO topoid
-    FROM topology.topology WHERE name = atopology;
+  BEGIN
+    SELECT id INTO topoid
+      FROM topology.topology WHERE name = atopology;
+  EXCEPTION WHEN NO_DATA_FOUND THEN
+    topoid := NULL;
+  END;
 
-  IF NOT FOUND THEN
+  IF topoid IS NULL THEN
     RAISE EXCEPTION 'Topology % does not exist', quote_literal(atopology);
   END IF;
 
@@ -1745,7 +1804,7 @@ BEGIN
       || ','
       || quote_literal(rec.table_name)
       || ','
-      || quote_literal(rec.feature_column)
+      || quote_nullable(rec.feature_column)
       || ')';
   END LOOP;
 
@@ -1817,7 +1876,12 @@ CREATE OR REPLACE FUNCTION topology.postgis_topology_scripts_installed() RETURNS
 	LANGUAGE 'sql' IMMUTABLE;
 
 -- Make sure topology is in database search path --
-SELECT topology.AddToSearchPath('topology');
+-- Wrapped in DO block because openGauss execute_sql_string skips top-level SELECT in extension scripts
+DO $$
+BEGIN
+	PERFORM topology.AddToSearchPath('topology');
+END
+$$;
 
 -- Make metadata tables publically visible
 -- See https://trac.osgeo.org/postgis/ticket/4575

@@ -387,8 +387,8 @@ DECLARE
   typ char(4);
   rec RECORD;
   ret int;
-  nodededges GEOMETRY;
-  points GEOMETRY;
+  nodededges public.GEOMETRY;
+  points public.GEOMETRY;
   snode_id int;
   enode_id int;
   tolerance FLOAT8;
@@ -409,9 +409,9 @@ BEGIN
   END;
 
   -- Check SRID compatibility
-  IF ST_SRID(acollection) != topoinfo.SRID THEN
+  IF public.ST_SRID(acollection) != topoinfo.SRID THEN
     RAISE EXCEPTION 'Geometry SRID (%) does not match topology SRID (%)',
-      ST_SRID(acollection), topoinfo.SRID;
+      public.ST_SRID(acollection), topoinfo.SRID;
   END IF;
 
   -- Verify pre-conditions (valid, empty topology schema exists)
@@ -456,17 +456,17 @@ BEGIN
   --
   -- Node input linework with itself
   --
-  WITH components AS ( SELECT geom FROM ST_Dump(acollection) )
-  SELECT ST_UnaryUnion(ST_Collect(geom)) FROM (
+  WITH components AS ( SELECT geom FROM public.ST_Dump(acollection) )
+  SELECT public.ST_UnaryUnion(public.ST_Collect(geom)) FROM (
     SELECT geom FROM components
-      WHERE ST_Dimension(geom) = 1
+      WHERE public.ST_Dimension(geom) = 1
     UNION ALL
-    SELECT ST_Boundary(geom) FROM components
-      WHERE ST_Dimension(geom) = 2
+    SELECT public.ST_Boundary(geom) FROM components
+      WHERE public.ST_Dimension(geom) = 2
   ) as linework INTO STRICT nodededges;
 
 #ifdef POSTGIS_TOPOLOGY_DEBUG
-  RAISE DEBUG 'Computed % noded edges', ST_NumGeometries(nodededges);
+  RAISE DEBUG 'Computed % noded edges', public.ST_NumGeometries(nodededges);
 #endif
 
   --
@@ -474,36 +474,36 @@ BEGIN
   -- NOTE: this is more of a workaround for GEOS splitting overlapping
   --       lines to each of the segments.
   --
-  SELECT ST_LineMerge(nodededges) INTO STRICT nodededges;
+  SELECT public.ST_LineMerge(nodededges) INTO STRICT nodededges;
 
 #ifdef POSTGIS_TOPOLOGY_DEBUG
-  RAISE DEBUG 'Merged edges: %', ST_NumGeometries(nodededges);
+  RAISE DEBUG 'Merged edges: %', public.ST_NumGeometries(nodededges);
 #endif
 
   --
   -- Collect input points and input lines endpoints
   --
-  WITH components AS ( SELECT geom FROM ST_Dump(acollection) )
-  SELECT ST_Union(geom) FROM (
+  WITH components AS ( SELECT geom FROM public.ST_Dump(acollection) )
+  SELECT public.ST_Union(geom) FROM (
     SELECT geom FROM components
-      WHERE ST_Dimension(geom) = 0
+      WHERE public.ST_Dimension(geom) = 0
     UNION ALL
-    SELECT ST_Boundary(geom) FROM components
-      WHERE ST_Dimension(geom) = 1
+    SELECT public.ST_Boundary(geom) FROM components
+      WHERE public.ST_Dimension(geom) = 1
   ) as nodes INTO STRICT points;
 
 #ifdef POSTGIS_TOPOLOGY_DEBUG
-  RAISE DEBUG 'Collected % input points', ST_NumGeometries(points);
+  RAISE DEBUG 'Collected % input points', public.ST_NumGeometries(points);
 #endif
 
   --
   -- Further split edges by points, if needed
   --
   IF points IS NOT NULL THEN
-    nodededges := ST_Split(nodededges, points);
+    nodededges := public.ST_Split(nodededges, points);
 #ifdef POSTGIS_TOPOLOGY_DEBUG
     RAISE DEBUG 'Noded edges became % after point-split',
-      ST_NumGeometries(nodededges);
+      public.ST_NumGeometries(nodededges);
 #endif
   END IF; -- points is not null
 
@@ -511,21 +511,21 @@ BEGIN
   -- Collect all nodes (from points and noded linework endpoints)
   --
 
-  WITH edges AS ( SELECT geom FROM ST_Dump(nodededges) )
-  SELECT ST_Union( -- TODO: ST_UnaryUnion ?
-          COALESCE(ST_UnaryUnion(ST_Collect(geom)),
-            ST_SetSRID('POINT EMPTY'::geometry, topoinfo.SRID)),
+  WITH edges AS ( SELECT geom FROM public.ST_Dump(nodededges) )
+  SELECT public.ST_Union( -- TODO: ST_UnaryUnion ?
+          COALESCE(public.ST_UnaryUnion(public.ST_Collect(geom)),
+            public.ST_SetSRID('POINT EMPTY'::public.geometry, topoinfo.SRID)),
           COALESCE(points,
-            ST_SetSRID('POINT EMPTY'::geometry, topoinfo.SRID))
+            public.ST_SetSRID('POINT EMPTY'::public.geometry, topoinfo.SRID))
          )
   FROM (
-    SELECT ST_StartPoint(geom) as geom FROM edges
+    SELECT public.ST_StartPoint(geom) as geom FROM edges
       UNION ALL
-    SELECT ST_EndPoint(geom) FROM edges
+    SELECT public.ST_EndPoint(geom) FROM edges
   ) as endpoints INTO points;
 
 #ifdef POSTGIS_TOPOLOGY_DEBUG
-  RAISE DEBUG 'Total nodes count: %', ST_NumGeometries(points);
+  RAISE DEBUG 'Total nodes count: %', public.ST_NumGeometries(points);
 #endif
 
   --
@@ -533,16 +533,16 @@ BEGIN
   -- later calls to AddEdgeModFace will tweak their being
   -- isolated or not...
   --
-  FOR rec IN SELECT geom FROM ST_Dump(points)
+  FOR rec IN SELECT geom FROM public.ST_Dump(points)
   LOOP
     PERFORM topology.ST_AddIsoNode(atopology, 0, rec.geom);
   END LOOP;
 
-  FOR rec IN SELECT geom FROM ST_Dump(nodededges)
+  FOR rec IN SELECT geom FROM public.ST_Dump(nodededges)
   LOOP
-    SELECT topology.GetNodeByPoint(atopology, st_startpoint(rec.geom), 0)
+    SELECT topology.GetNodeByPoint(atopology, public.st_startpoint(rec.geom), 0)
       INTO STRICT snode_id;
-    SELECT topology.GetNodeByPoint(atopology, st_endpoint(rec.geom), 0)
+    SELECT topology.GetNodeByPoint(atopology, public.st_endpoint(rec.geom), 0)
       INTO STRICT enode_id;
     PERFORM topology.ST_AddEdgeModFace(atopology, snode_id, enode_id, rec.geom);
   END LOOP;

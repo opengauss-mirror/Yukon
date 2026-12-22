@@ -38,21 +38,27 @@ DECLARE
   gml text;
 BEGIN
 
-  nsprefix := 'gml:';
-  IF NOT nsprefix_in IS NULL THEN
-    IF nsprefix_in = '' THEN
-      nsprefix = nsprefix_in;
+  -- In openGauss A-compatibility mode (where '' IS NULL), a caller passing ''
+  -- for "no namespace prefix" arrives as NULL, matching public.ST_AsGML().
+  -- In PG-compatibility mode (where '' IS NOT NULL), NULL defaults to 'gml:'.
+  IF nsprefix_in IS NULL THEN
+    IF '' IS NULL THEN
+      nsprefix := '';
     ELSE
-      nsprefix = nsprefix_in || ':';
+      nsprefix := 'gml:';
     END IF;
+  ELSIF nsprefix_in = '' THEN
+    nsprefix := '';
+  ELSE
+    nsprefix := nsprefix_in || ':';
   END IF;
 
   gml := '<' || nsprefix || 'Node ' || nsprefix
-    || 'id="' || idprefix || 'N' || id || '"';
+    || 'id="' || COALESCE(idprefix, '') || 'N' || id || '"';
   IF point IS NOT NULL THEN
     gml = gml || '>'
               || '<' || nsprefix || 'pointProperty>'
-              || ST_AsGML(gmlver, point, prec, options, nsprefix_in)
+              || public.ST_AsGML(gmlver, point, prec, options, nsprefix_in)
               || '</' || nsprefix || 'pointProperty>'
               || '</' || nsprefix || 'Node>';
   ELSE
@@ -81,29 +87,37 @@ DECLARE
   gml text;
 BEGIN
 
-  nsprefix := 'gml:';
-  IF nsprefix_in IS NOT NULL THEN
-    IF nsprefix_in = '' THEN
-      nsprefix = nsprefix_in;
+  -- See _AsGMLNode() for openGauss A-mode ('' IS NULL) vs PG-mode handling.
+  IF nsprefix_in IS NULL THEN
+    IF '' IS NULL THEN
+      nsprefix := '';
     ELSE
-      nsprefix = nsprefix_in || ':';
+      nsprefix := 'gml:';
     END IF;
+  ELSIF nsprefix_in = '' THEN
+    nsprefix := '';
+  ELSE
+    nsprefix := nsprefix_in || ':';
   END IF;
 
   gml := '<' || nsprefix || 'Edge ' || nsprefix
-    || 'id="' || idprefix || 'E' || edge_id || '">';
+    || 'id="' || COALESCE(idprefix, '') || 'E' || edge_id || '">';
 
   -- Start node
   gml = gml || '<' || nsprefix || 'directedNode orientation="-"';
   -- Do visited bookkeeping if visitedTable was given
   visited = NULL;
   IF visitedTable IS NOT NULL THEN
-    EXECUTE 'SELECT true FROM '
-            || visitedTable::text
-            || ' WHERE element_type = 1 AND element_id = '
-            || start_node LIMIT 1 INTO visited;
+    BEGIN
+      EXECUTE 'SELECT true FROM '
+              || visitedTable::text
+              || ' WHERE element_type = 1 AND element_id = '
+              || start_node || ' LIMIT 1' INTO visited;
+    EXCEPTION WHEN NO_DATA_FOUND THEN
+      visited := NULL;
+    END;
     IF visited IS NOT NULL THEN
-      gml = gml || ' xlink:href="#' || idprefix || 'N' || start_node || '" />';
+      gml = gml || ' xlink:href="#' || COALESCE(idprefix, '') || 'N' || start_node || '" />';
     ELSE
       -- Mark as visited
       EXECUTE 'INSERT INTO ' || visitedTable::text
@@ -123,12 +137,16 @@ BEGIN
   -- Do visited bookkeeping if visitedTable was given
   visited = NULL;
   IF visitedTable IS NOT NULL THEN
-    EXECUTE 'SELECT true FROM '
-            || visitedTable::text
-            || ' WHERE element_type = 1 AND element_id = '
-            || end_node LIMIT 1 INTO visited;
+    BEGIN
+      EXECUTE 'SELECT true FROM '
+              || visitedTable::text
+              || ' WHERE element_type = 1 AND element_id = '
+              || end_node || ' LIMIT 1' INTO visited;
+    EXCEPTION WHEN NO_DATA_FOUND THEN
+      visited := NULL;
+    END;
     IF visited IS NOT NULL THEN
-      gml = gml || ' xlink:href="#' || idprefix || 'N' || end_node || '" />';
+      gml = gml || ' xlink:href="#' || COALESCE(idprefix, '') || 'N' || end_node || '" />';
     ELSE
       -- Mark as visited
       EXECUTE 'INSERT INTO ' || visitedTable::text
@@ -145,7 +163,7 @@ BEGIN
 
   IF line IS NOT NULL THEN
     gml = gml || '<' || nsprefix || 'curveProperty>'
-              || ST_AsGML(gmlver, line, prec, options, nsprefix_in)
+              || public.ST_AsGML(gmlver, line, prec, options, nsprefix_in)
               || '</' || nsprefix || 'curveProperty>';
   END IF;
 
@@ -174,39 +192,43 @@ DECLARE
   gml text;
   rec RECORD;
   rec2 RECORD;
-  bounds geometry;
+  bounds public.geometry;
 BEGIN
 
-  nsprefix := 'gml:';
-  IF nsprefix_in IS NOT NULL THEN
-    IF nsprefix_in = '' THEN
-      nsprefix = nsprefix_in;
+  -- See _AsGMLNode() for openGauss A-mode ('' IS NULL) vs PG-mode handling.
+  IF nsprefix_in IS NULL THEN
+    IF '' IS NULL THEN
+      nsprefix := '';
     ELSE
-      nsprefix = nsprefix_in || ':';
+      nsprefix := 'gml:';
     END IF;
+  ELSIF nsprefix_in = '' THEN
+    nsprefix := '';
+  ELSE
+    nsprefix := nsprefix_in || ':';
   END IF;
 
   gml := '<' || nsprefix || 'Face ' || nsprefix
-    || 'id="' || idprefix || 'F' || face_id || '">';
+    || 'id="' || COALESCE(idprefix, '') || 'F' || face_id || '">';
 
   -- Construct the face geometry, then for each polygon:
-  FOR rec IN SELECT (ST_DumpRings((ST_Dump(ST_ForceRHR(
+  FOR rec IN SELECT (public.ST_DumpRings((public.ST_Dump(public.ST_ForceRHR(
     topology.ST_GetFaceGeometry(toponame, face_id)))).geom)).geom
   LOOP
 
       -- Contents of a directed face are the list of edges
       -- that cover the specific ring
-      bounds = ST_Boundary(rec.geom);
+      bounds = public.ST_Boundary(rec.geom);
 
       FOR rec2 IN EXECUTE
-        'SELECT e.*, ST_LineLocatePoint($1'
-        || ', ST_LineInterpolatePoint(e.geom, 0.2)) as pos'
-        || ', ST_LineLocatePoint($1'
-        || ', ST_LineInterpolatePoint(e.geom, 0.8)) as pos2 FROM '
+        'SELECT e.*, public.ST_LineLocatePoint($1'
+        || ', public.ST_LineInterpolatePoint(e.geom, 0.2)) as pos'
+        || ', public.ST_LineLocatePoint($1'
+        || ', public.ST_LineInterpolatePoint(e.geom, 0.8)) as pos2 FROM '
         || quote_ident(toponame)
         || '.edge e WHERE ( e.left_face = $2'
         || ' OR e.right_face = $2'
-        || ') AND ST_Covers($1'
+        || ') AND public.ST_Covers($1'
         || ', e.geom) ORDER BY pos'
         USING bounds, face_id
       LOOP
@@ -221,14 +243,17 @@ BEGIN
 
         -- Do visited bookkeeping if visitedTable was given
         IF visitedTable IS NOT NULL THEN
-
-          EXECUTE 'SELECT true FROM '
-            || visitedTable::text
-            || ' WHERE element_type = 2 AND element_id = '
-            || rec2.edge_id LIMIT 1 INTO visited;
+          BEGIN
+            EXECUTE 'SELECT true FROM '
+              || visitedTable::text
+              || ' WHERE element_type = 2 AND element_id = '
+              || rec2.edge_id || ' LIMIT 1' INTO visited;
+          EXCEPTION WHEN NO_DATA_FOUND THEN
+            visited := NULL;
+          END;
           IF visited THEN
             -- Use xlink:href if visited
-            gml = gml || ' xlink:href="#' || idprefix || 'E'
+            gml = gml || ' xlink:href="#' || COALESCE(idprefix, '') || 'E'
                       || rec2.edge_id || '" />';
             CONTINUE;
           ELSE
@@ -282,13 +307,17 @@ DECLARE
   rec2 RECORD;
 BEGIN
 
-  nsprefix := 'gml:';
-  IF nsprefix_in IS NOT NULL THEN
-    IF nsprefix_in = '' THEN
-      nsprefix = nsprefix_in;
+  -- See _AsGMLNode() for openGauss A-mode ('' IS NULL) vs PG-mode handling.
+  IF nsprefix_in IS NULL THEN
+    IF '' IS NULL THEN
+      nsprefix := '';
     ELSE
-      nsprefix = nsprefix_in || ':';
+      nsprefix := 'gml:';
     END IF;
+  ELSIF nsprefix_in = '' THEN
+    nsprefix := '';
+  ELSE
+    nsprefix := nsprefix_in || ':';
   END IF;
 
   precision := 15;
@@ -318,12 +347,16 @@ BEGIN
       gml = gml || '<' || nsprefix || 'directedNode';
       -- Do visited bookkeeping if visitedTable was given
       IF visitedTable IS NOT NULL THEN
-        EXECUTE 'SELECT true FROM '
-                || visitedTable::text
-                || ' WHERE element_type = 1 AND element_id = '
-                || rec.element_id LIMIT 1 INTO visited;
+        BEGIN
+          EXECUTE 'SELECT true FROM '
+                  || visitedTable::text
+                  || ' WHERE element_type = 1 AND element_id = '
+                  || rec.element_id || ' LIMIT 1' INTO visited;
+        EXCEPTION WHEN NO_DATA_FOUND THEN
+          visited := NULL;
+        END;
         IF visited IS NOT NULL THEN
-          gml = gml || ' xlink:href="#' || idprefix || 'N' || rec.element_id || '" />';
+          gml = gml || ' xlink:href="#' || COALESCE(idprefix, '') || 'N' || rec.element_id || '" />';
           CONTINUE;
         ELSE
           -- Mark as visited
@@ -342,15 +375,15 @@ BEGIN
   ELSIF tg.type = 2 THEN -- lineal
     gml = '<' || nsprefix || 'TopoCurve>';
 
-    FOR rec IN SELECT (ST_Dump(topology.Geometry(tg))).geom
+    FOR rec IN SELECT (public.ST_Dump(topology.Geometry(tg))).geom
     LOOP
       FOR rec2 IN EXECUTE
-        'SELECT e.*, ST_LineLocatePoint($1'
-        || ', ST_LineInterpolatePoint(e.geom, 0.2)) as pos'
-        || ', ST_LineLocatePoint($1'
-        || ', ST_LineInterpolatePoint(e.geom, 0.8)) as pos2 FROM '
+        'SELECT e.*, public.ST_LineLocatePoint($1'
+        || ', public.ST_LineInterpolatePoint(e.geom, 0.2)) as pos'
+        || ', public.ST_LineLocatePoint($1'
+        || ', public.ST_LineInterpolatePoint(e.geom, 0.8)) as pos2 FROM '
         || quote_ident(toponame)
-        || '.edge e WHERE ST_Covers($1'
+        || '.edge e WHERE public.ST_Covers($1'
         || ', e.geom) ORDER BY pos'
         -- TODO: add relation to the conditional, to reduce load ?
         USING rec.geom
@@ -366,14 +399,17 @@ BEGIN
 
         -- Do visited bookkeeping if visitedTable was given
         IF visitedTable IS NOT NULL THEN
-
-          EXECUTE 'SELECT true FROM '
-            || visitedTable::text
-            || ' WHERE element_type = 2 AND element_id = '
-            || rec2.edge_id LIMIT 1 INTO visited;
+          BEGIN
+            EXECUTE 'SELECT true FROM '
+              || visitedTable::text
+              || ' WHERE element_type = 2 AND element_id = '
+              || rec2.edge_id || ' LIMIT 1' INTO visited;
+          EXCEPTION WHEN NO_DATA_FOUND THEN
+            visited := NULL;
+          END;
           IF visited THEN
             -- Use xlink:href if visited
-            gml = gml || ' xlink:href="#' || idprefix || 'E' || rec2.edge_id || '" />';
+            gml = gml || ' xlink:href="#' || COALESCE(idprefix, '') || 'E' || rec2.edge_id || '" />';
             CONTINUE;
           ELSE
             -- Mark as visited otherwise
@@ -413,12 +449,16 @@ BEGIN
       gml = gml || '<' || nsprefix || 'directedFace';
       -- Do visited bookkeeping if visitedTable was given
       IF visitedTable IS NOT NULL THEN
-        EXECUTE 'SELECT true FROM '
-                || visitedTable::text
-                || ' WHERE element_type = 3 AND element_id = '
-                || rec.face_id LIMIT 1 INTO visited;
+        BEGIN
+          EXECUTE 'SELECT true FROM '
+                  || visitedTable::text
+                  || ' WHERE element_type = 3 AND element_id = '
+                  || rec.face_id || ' LIMIT 1' INTO visited;
+        EXCEPTION WHEN NO_DATA_FOUND THEN
+          visited := NULL;
+        END;
         IF visited IS NOT NULL THEN
-          gml = gml || ' xlink:href="#' || idprefix || 'F' || rec.face_id || '" />';
+          gml = gml || ' xlink:href="#' || COALESCE(idprefix, '') || 'F' || rec.face_id || '" />';
           CONTINUE;
         ELSE
           -- Mark as visited
