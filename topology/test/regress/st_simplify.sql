@@ -48,4 +48,46 @@ SELECT 'HS2',
   ST_Equals(ST_Simplify(tg, 1), 'POLYGON((0 0,1 3,2 0,0 0))')
 FROM tt.bigareas WHERE id = 2;
 
+-- Test COLLECTION (type=4) TopoGeometry simplification
+CREATE TABLE tt.mixed(id serial, g geometry);
+INSERT INTO _test_layers SELECT 3,
+  AddTopoGeometryColumn('tt', 'tt', 'mixed', 'tg', 'collection')
+  FROM _test_layers WHERE id = 1;
+SELECT 'L' || layer_id FROM _test_layers WHERE id = 3;
+INSERT INTO tt.mixed(g) VALUES
+  ('GEOMETRYCOLLECTION(POLYGON((10 0,15 0.1,20 0,20 10,10 10,10 0)),LINESTRING(30 0,35 0.1,40 0),POINT(50 50))'),
+  ('GEOMETRYCOLLECTION(POINT(60 60))'),
+  ('GEOMETRYCOLLECTION(LINESTRING(70 0,75 0.1,80 0))'),
+  ('GEOMETRYCOLLECTION(POLYGON((90 0,95 0.1,100 0,100 10,90 10,90 0)))'),
+  ('GEOMETRYCOLLECTION EMPTY');
+UPDATE tt.mixed SET tg = toTopoGeom(g, 'tt', (SELECT layer_id FROM _test_layers WHERE id = 3));
+SELECT 'C1',
+  GeometryType(ST_Simplify(tg, 0.5)),
+  ST_IsValid(ST_Simplify(tg, 0.5)),
+  ST_Equals(
+    ST_Simplify(tg, 0.5),
+    'GEOMETRYCOLLECTION(MULTIPOLYGON(((10 0,20 0,20 10,10 10,10 0))),MULTILINESTRING((30 0,40 0)),POINT(50 50))'
+  )
+FROM tt.mixed WHERE id = 1;
+SELECT 'C2_tol0',
+  GeometryType(ST_Simplify(tg, 0)),
+  ST_IsValid(ST_Simplify(tg, 0)),
+  ST_Equals(ST_Simplify(tg, 0), g)
+FROM tt.mixed WHERE id = 1;
+SELECT 'C3_pt',
+  GeometryType(ST_Simplify(tg, 0.5)),
+  ST_Equals(ST_Simplify(tg, 0.5), 'MULTIPOINT(60 60)')
+FROM tt.mixed WHERE id = 2;
+SELECT 'C4_ln',
+  GeometryType(ST_Simplify(tg, 0.5)),
+  ST_Equals(ST_Simplify(tg, 0.5), 'MULTILINESTRING((70 0,80 0))')
+FROM tt.mixed WHERE id = 3;
+SELECT 'C5_poly',
+  GeometryType(ST_Simplify(tg, 0.5)),
+  ST_Equals(ST_Simplify(tg, 0.5), 'MULTIPOLYGON(((90 0,100 0,100 10,90 10,90 0)))')
+FROM tt.mixed WHERE id = 4;
+SELECT 'C6_empty',
+  ST_Simplify(tg, 0.5) IS NULL
+FROM tt.mixed WHERE id = 5;
+
 SELECT DropTopology('tt') IS NULL;

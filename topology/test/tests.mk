@@ -74,5 +74,7 @@ TESTS += \
 	$(topsrcdir)/topology/test/regress/topojson.sql \
   $(topsrcdir)/topology/test/regress/topologysummary.sql \
 	$(topsrcdir)/topology/test/regress/totopogeom.sql \
-	$(topsrcdir)/topology/test/regress/validatetopology.sql
+	$(topsrcdir)/topology/test/regress/validatetopology.sql \
+	$(topsrcdir)/topology/test/regress/special_topology_names.sql \
+	$(topsrcdir)/topology/test/regress/temp_table_safety.sql
 

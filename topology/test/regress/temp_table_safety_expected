@@ -1,0 +1,19 @@
+t
+1
+1
+val_with_caller_temps|0
+tj_with_caller_temps|t
+caller_temps_sum|100
+rings_direct_1|0
+rings_direct_2|0
+leftover_after_rings|0
+ERROR:  column "arc_id" does not exist at character 8
+tj_after_error|t
+leftover_after_tj_err|0
+ERROR:  Topology schema no_such_topo_xyz does not exist
+t
+ERROR:  column "mbr" does not exist at character 125
+val_after_error|0
+leftover_after_val_err|0
+Topology 't_tmp_safe' dropped
+Topology 't_tmp_broken' dropped
