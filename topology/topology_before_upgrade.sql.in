@@ -7,6 +7,154 @@
 --
 --
 -- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+-- Block unsupported upgrade when legacy postgis_topology objects exist in schema "public".
+-- All checks inspect exact column types, extension ownership, C library path, or
+-- topology-specific composite/domain types to avoid false positives on unrelated user objects.
+DO $$
+DECLARE
+  conflict_obj text;
+BEGIN
+  -- 0. Check if postgis_topology extension itself is installed in schema "public"
+  IF EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_extension e
+    JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
+    WHERE e.extname = 'postgis_topology'
+      AND n.nspname = 'public'
+  ) THEN
+    conflict_obj := 'extension postgis_topology in schema public';
+  END IF;
+
+  -- 1. Check for legacy public.topology metadata table (exact 5 columns and types)
+  IF conflict_obj IS NULL AND EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public'
+      AND c.relname = 'topology'
+      AND c.relkind = 'r'
+      AND (
+        SELECT count(*)
+        FROM pg_catalog.pg_attribute a
+        WHERE a.attrelid = c.oid
+          AND a.attnum > 0
+          AND NOT a.attisdropped
+      ) = 5
+      AND (
+        SELECT count(*)
+        FROM pg_catalog.pg_attribute a
+        JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+        WHERE a.attrelid = c.oid
+          AND a.attnum > 0
+          AND NOT a.attisdropped
+          AND (
+            (a.attname = 'id'        AND t.typname = 'int4') OR
+            (a.attname = 'name'      AND t.typname = 'varchar') OR
+            (a.attname = 'srid'      AND t.typname = 'int4') OR
+            (a.attname = 'precision' AND t.typname = 'float8') OR
+            (a.attname = 'hasz'      AND t.typname = 'bool')
+          )
+      ) = 5
+  ) THEN
+    conflict_obj := 'table public.topology';
+  END IF;
+
+  -- 2. Check for legacy public.layer metadata table (exact 8 columns and types)
+  IF conflict_obj IS NULL AND EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public'
+      AND c.relname = 'layer'
+      AND c.relkind = 'r'
+      AND (
+        SELECT count(*)
+        FROM pg_catalog.pg_attribute a
+        WHERE a.attrelid = c.oid
+          AND a.attnum > 0
+          AND NOT a.attisdropped
+      ) = 8
+      AND (
+        SELECT count(*)
+        FROM pg_catalog.pg_attribute a
+        JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+        WHERE a.attrelid = c.oid
+          AND a.attnum > 0
+          AND NOT a.attisdropped
+          AND (
+            (a.attname = 'topology_id'    AND t.typname = 'int4') OR
+            (a.attname = 'layer_id'       AND t.typname = 'int4') OR
+            (a.attname = 'schema_name'    AND t.typname = 'varchar') OR
+            (a.attname = 'table_name'     AND t.typname = 'varchar') OR
+            (a.attname = 'feature_column' AND t.typname = 'varchar') OR
+            (a.attname = 'feature_type'   AND t.typname = 'int4') OR
+            (a.attname = 'level'          AND t.typname = 'int4') OR
+            (a.attname = 'child_id'       AND t.typname = 'int4')
+          )
+      ) = 8
+  ) THEN
+    conflict_obj := 'table public.layer';
+  END IF;
+
+  -- 3. Check for legacy topology types / domains in public
+  IF conflict_obj IS NULL THEN
+    BEGIN
+      SELECT 'type/domain public.' || t.typname INTO conflict_obj
+      FROM pg_catalog.pg_type t
+      JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+      WHERE n.nspname = 'public'
+        AND t.typname IN (
+          'topogeometry', 'topoelement', 'topoelementarray',
+          'getfaceedges_returntype', 'validatetopology_returntype'
+        )
+      LIMIT 1;
+    EXCEPTION WHEN NO_DATA_FOUND THEN
+      conflict_obj := NULL;
+    END;
+  END IF;
+
+  -- 4. Check for legacy topology C functions in public (by probin) or
+  --    exact legacy topology function signatures in public
+  IF conflict_obj IS NULL THEN
+    BEGIN
+      SELECT 'function public.' || p.proname || '(' || pg_catalog.pg_get_function_identity_arguments(p.oid) || ')'
+      INTO conflict_obj
+      FROM pg_catalog.pg_proc p
+      JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+      WHERE n.nspname = 'public'
+        AND (
+          p.probin LIKE '%postgis_topology%'
+          OR (p.proname = 'createtopology' AND pg_catalog.pg_get_function_identity_arguments(p.oid) IN (
+                'character varying',
+                'character varying, integer',
+                'character varying, integer, double precision',
+                'character varying, integer, double precision, boolean'
+              ))
+          OR (p.proname = 'droptopology' AND pg_catalog.pg_get_function_identity_arguments(p.oid) = 'character varying')
+          OR (p.proname = 'copytopology' AND pg_catalog.pg_get_function_identity_arguments(p.oid) = 'character varying, character varying')
+          OR (p.proname = 'addtopogeometrycolumn' AND pg_catalog.pg_get_function_identity_arguments(p.oid) IN (
+                'character varying, character varying, character varying, character varying, character varying',
+                'character varying, character varying, character varying, character varying, character varying, integer'
+              ))
+          OR (p.proname = 'droptopogeometrycolumn' AND pg_catalog.pg_get_function_identity_arguments(p.oid) = 'character varying, character varying, character varying')
+          OR (p.proname = 'validatetopology' AND pg_catalog.pg_get_function_identity_arguments(p.oid) IN (
+                'character varying',
+                'character varying, geometry'
+              ))
+          OR (p.proname = 'topologysummary' AND pg_catalog.pg_get_function_identity_arguments(p.oid) = 'character varying')
+        )
+      LIMIT 1;
+    EXCEPTION WHEN NO_DATA_FOUND THEN
+      conflict_obj := NULL;
+    END;
+  END IF;
+
+  IF conflict_obj IS NOT NULL THEN
+    RAISE EXCEPTION 'In-place upgrade is blocked: detected conflicting topology object (%) in schema "public". Please migrate/clean up public topology objects and reinstall postgis_topology in schema "topology"', conflict_obj;
+  END IF;
+END
+$$;
+
 -- These are functions where the argument names may have changed  --
 -- so have to be dropped before upgrade can happen for 9.0+ --
 -- argument names changed --
@@ -28,3 +176,9 @@ DROP FUNCTION IF EXISTS topology.validatetopology(varchar);
 -- being optional (3.2.0)
 DROP FUNCTION IF EXISTS topology.AddNode(varchar, geometry);
 DROP FUNCTION IF EXISTS topology.AddNode(varchar, geometry, boolean, boolean);
+
+-- Internal ValidateTopology helpers updated to accept explicit topology schema name / suffix
+DROP FUNCTION IF EXISTS topology._ValidateTopologyGetRingEdges(int);
+DROP FUNCTION IF EXISTS topology._ValidateTopologyEdgeLinking(geometry);
+DROP FUNCTION IF EXISTS topology._ValidateTopologyRings(geometry);
+DROP FUNCTION IF EXISTS topology._ValidateTopologyRings(varchar, geometry);

@@ -1,2 +1,15 @@
-SELECT pg_catalog.pg_extension_config_dump('topology.topology', '');
-SELECT pg_catalog.pg_extension_config_dump('topology.layer', '');
+DO $$
+DECLARE
+	cond text;
+BEGIN
+	-- In openGauss A-mode, '' is NULL and pg_extension_config_dump is STRICT,
+	-- so pass 'WHERE TRUE' in A-mode to register editable extension tables.
+	IF '' IS NULL THEN
+		cond := 'WHERE TRUE';
+	ELSE
+		cond := '';
+	END IF;
+	PERFORM pg_catalog.pg_extension_config_dump('topology.topology', cond);
+	PERFORM pg_catalog.pg_extension_config_dump('topology.layer', cond);
+END
+$$;

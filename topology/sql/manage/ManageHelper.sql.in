@@ -25,7 +25,32 @@ DECLARE
 	var_result text;
 	var_cur_search_path text;
 BEGIN
-	SELECT reset_val INTO var_cur_search_path FROM pg_settings WHERE name = 'search_path';
+	-- In openGauss, CREATE EXTENSION temporarily overrides search_path
+	-- (including pg_settings.reset_val) to the extension schema during script
+	-- execution. Check pg_db_role_setting first so AddToSearchPath still
+	-- persists the schema to the database default search_path.
+	BEGIN
+		SELECT substring(cfg FROM 13) INTO var_cur_search_path
+		FROM (
+			SELECT unnest(s.setconfig) AS cfg
+			FROM pg_catalog.pg_db_role_setting s
+			JOIN pg_catalog.pg_database d ON s.setdatabase = d.oid
+			WHERE d.datname = current_database() AND s.setrole = 0
+		) t
+		WHERE cfg LIKE 'search_path=%'
+		LIMIT 1;
+	EXCEPTION WHEN NO_DATA_FOUND THEN
+		var_cur_search_path := NULL;
+	END;
+
+	IF var_cur_search_path IS NULL THEN
+		SELECT CASE
+			WHEN reset_val LIKE '%' || quote_ident(a_schema_name) || '%' THEN boot_val
+			ELSE reset_val
+		END INTO var_cur_search_path
+		FROM pg_settings WHERE name = 'search_path';
+	END IF;
+
 	IF var_cur_search_path LIKE '%' || quote_ident(a_schema_name) || '%' THEN
 		var_result := a_schema_name || ' already in database search_path';
 	ELSE

@@ -15,5 +15,9 @@
 -- and should be called at the end of the extension upgrade file
 -- removes all postgis_topology functions from postgis_topology extension since they will be readded
 -- during upgrade
-SELECT postgis_extension_remove_objects('postgis_topology', 'FUNCTION');
-SELECT postgis_extension_remove_objects('postgis_topology', 'AGGREGATE');
+DO $$
+BEGIN
+	PERFORM postgis_extension_remove_objects('postgis_topology', 'FUNCTION');
+	PERFORM postgis_extension_remove_objects('postgis_topology', 'AGGREGATE');
+END
+$$;
