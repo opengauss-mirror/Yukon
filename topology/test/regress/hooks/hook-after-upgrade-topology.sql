@@ -1,2 +1,2 @@
-SELECT public.DropTopology('upgrade_test');
+SELECT topology.DropTopology('upgrade_test');
 

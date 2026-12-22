@@ -1,5 +1,5 @@
 BEGIN;
-SELECT public.CreateTopology('topoperf');
+SELECT topology.CreateTopology('topoperf');
 
 --\timing on
 CREATE TABLE topoperf.case_full_coverage_no_holes
