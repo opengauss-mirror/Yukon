@@ -1,2 +1,2 @@
-SELECT public.createTopology('upgrade_test');
+SELECT topology.createTopology('upgrade_test');
 

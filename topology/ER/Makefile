@@ -1,7 +1,7 @@
 
-public.png: public.fig
+topology.png: topology.fig
 	fig2dev -L png $< $@
 
 clean:
-	rm public.png
+	rm topology.png
 

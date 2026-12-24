@@ -29,7 +29,7 @@
 -- text _AsGMLNode(id, point, nsprefix, precision, options, idprefix, gmlver)
 --
 -- }{
-CREATE OR REPLACE FUNCTION public._AsGMLNode(id int, point geometry, nsprefix_in text, prec int, options int, idprefix text, gmlver int)
+CREATE OR REPLACE FUNCTION topology._AsGMLNode(id int, point geometry, nsprefix_in text, prec int, options int, idprefix text, gmlver int)
   RETURNS text
 AS
 $$
@@ -38,21 +38,27 @@ DECLARE
   gml text;
 BEGIN
 
-  nsprefix := 'gml:';
-  IF NOT nsprefix_in IS NULL THEN
-    IF nsprefix_in = '' THEN
-      nsprefix = nsprefix_in;
+  -- In openGauss A-compatibility mode (where '' IS NULL), a caller passing ''
+  -- for "no namespace prefix" arrives as NULL, matching public.ST_AsGML().
+  -- In PG-compatibility mode (where '' IS NOT NULL), NULL defaults to 'gml:'.
+  IF nsprefix_in IS NULL THEN
+    IF '' IS NULL THEN
+      nsprefix := '';
     ELSE
-      nsprefix = nsprefix_in || ':';
+      nsprefix := 'gml:';
     END IF;
+  ELSIF nsprefix_in = '' THEN
+    nsprefix := '';
+  ELSE
+    nsprefix := nsprefix_in || ':';
   END IF;
 
   gml := '<' || nsprefix || 'Node ' || nsprefix
-    || 'id="' || idprefix || 'N' || id || '"';
+    || 'id="' || COALESCE(idprefix, '') || 'N' || id || '"';
   IF point IS NOT NULL THEN
     gml = gml || '>'
               || '<' || nsprefix || 'pointProperty>'
-              || ST_AsGML(gmlver, point, prec, options, nsprefix_in)
+              || public.ST_AsGML(gmlver, point, prec, options, nsprefix_in)
               || '</' || nsprefix || 'pointProperty>'
               || '</' || nsprefix || 'Node>';
   ELSE
@@ -71,7 +77,7 @@ LANGUAGE 'plpgsql' IMMUTABLE;
 --                 nsprefix, precision, options, idprefix, gmlVersion)
 --
 -- }{
-CREATE OR REPLACE FUNCTION public._AsGMLEdge(edge_id int, start_node int,end_node int, line geometry, visitedTable regclass, nsprefix_in text, prec int, options int, idprefix text, gmlver int)
+CREATE OR REPLACE FUNCTION topology._AsGMLEdge(edge_id int, start_node int,end_node int, line geometry, visitedTable regclass, nsprefix_in text, prec int, options int, idprefix text, gmlver int)
   RETURNS text
 AS
 $$
@@ -81,29 +87,37 @@ DECLARE
   gml text;
 BEGIN
 
-  nsprefix := 'gml:';
-  IF nsprefix_in IS NOT NULL THEN
-    IF nsprefix_in = '' THEN
-      nsprefix = nsprefix_in;
+  -- See _AsGMLNode() for openGauss A-mode ('' IS NULL) vs PG-mode handling.
+  IF nsprefix_in IS NULL THEN
+    IF '' IS NULL THEN
+      nsprefix := '';
     ELSE
-      nsprefix = nsprefix_in || ':';
+      nsprefix := 'gml:';
     END IF;
+  ELSIF nsprefix_in = '' THEN
+    nsprefix := '';
+  ELSE
+    nsprefix := nsprefix_in || ':';
   END IF;
 
   gml := '<' || nsprefix || 'Edge ' || nsprefix
-    || 'id="' || idprefix || 'E' || edge_id || '">';
+    || 'id="' || COALESCE(idprefix, '') || 'E' || edge_id || '">';
 
   -- Start node
   gml = gml || '<' || nsprefix || 'directedNode orientation="-"';
   -- Do visited bookkeeping if visitedTable was given
   visited = NULL;
   IF visitedTable IS NOT NULL THEN
-    EXECUTE 'SELECT true FROM '
-            || visitedTable::text
-            || ' WHERE element_type = 1 AND element_id = '
-            || start_node LIMIT 1 INTO visited;
+    BEGIN
+      EXECUTE 'SELECT true FROM '
+              || visitedTable::text
+              || ' WHERE element_type = 1 AND element_id = '
+              || start_node || ' LIMIT 1' INTO visited;
+    EXCEPTION WHEN NO_DATA_FOUND THEN
+      visited := NULL;
+    END;
     IF visited IS NOT NULL THEN
-      gml = gml || ' xlink:href="#' || idprefix || 'N' || start_node || '" />';
+      gml = gml || ' xlink:href="#' || COALESCE(idprefix, '') || 'N' || start_node || '" />';
     ELSE
       -- Mark as visited
       EXECUTE 'INSERT INTO ' || visitedTable::text
@@ -113,7 +127,7 @@ BEGIN
   END IF;
   IF visited IS NULL THEN
     gml = gml || '>';
-    gml = gml || public._AsGMLNode(start_node, NULL, nsprefix_in,
+    gml = gml || topology._AsGMLNode(start_node, NULL, nsprefix_in,
                                      prec, options, idprefix, gmlver);
     gml = gml || '</' || nsprefix || 'directedNode>';
   END IF;
@@ -123,12 +137,16 @@ BEGIN
   -- Do visited bookkeeping if visitedTable was given
   visited = NULL;
   IF visitedTable IS NOT NULL THEN
-    EXECUTE 'SELECT true FROM '
-            || visitedTable::text
-            || ' WHERE element_type = 1 AND element_id = '
-            || end_node LIMIT 1 INTO visited;
+    BEGIN
+      EXECUTE 'SELECT true FROM '
+              || visitedTable::text
+              || ' WHERE element_type = 1 AND element_id = '
+              || end_node || ' LIMIT 1' INTO visited;
+    EXCEPTION WHEN NO_DATA_FOUND THEN
+      visited := NULL;
+    END;
     IF visited IS NOT NULL THEN
-      gml = gml || ' xlink:href="#' || idprefix || 'N' || end_node || '" />';
+      gml = gml || ' xlink:href="#' || COALESCE(idprefix, '') || 'N' || end_node || '" />';
     ELSE
       -- Mark as visited
       EXECUTE 'INSERT INTO ' || visitedTable::text
@@ -138,14 +156,14 @@ BEGIN
   END IF;
   IF visited IS NULL THEN
     gml = gml || '>';
-    gml = gml || public._AsGMLNode(end_node, NULL, nsprefix_in,
+    gml = gml || topology._AsGMLNode(end_node, NULL, nsprefix_in,
                                      prec, options, idprefix, gmlver);
     gml = gml || '</' || nsprefix || 'directedNode>';
   END IF;
 
   IF line IS NOT NULL THEN
     gml = gml || '<' || nsprefix || 'curveProperty>'
-              || ST_AsGML(gmlver, line, prec, options, nsprefix_in)
+              || public.ST_AsGML(gmlver, line, prec, options, nsprefix_in)
               || '</' || nsprefix || 'curveProperty>';
   END IF;
 
@@ -164,7 +182,7 @@ LANGUAGE 'plpgsql' VOLATILE; -- writes into visitedTable
 --                 nsprefix, precision, options, idprefix, gmlVersion)
 --
 -- }{
-CREATE OR REPLACE FUNCTION public._AsGMLFace(toponame text, face_id int, visitedTable regclass, nsprefix_in text, prec int, options int, idprefix text, gmlver int)
+CREATE OR REPLACE FUNCTION topology._AsGMLFace(toponame text, face_id int, visitedTable regclass, nsprefix_in text, prec int, options int, idprefix text, gmlver int)
   RETURNS text
 AS
 $$
@@ -177,36 +195,40 @@ DECLARE
   bounds public.geometry;
 BEGIN
 
-  nsprefix := 'gml:';
-  IF nsprefix_in IS NOT NULL THEN
-    IF nsprefix_in = '' THEN
-      nsprefix = nsprefix_in;
+  -- See _AsGMLNode() for openGauss A-mode ('' IS NULL) vs PG-mode handling.
+  IF nsprefix_in IS NULL THEN
+    IF '' IS NULL THEN
+      nsprefix := '';
     ELSE
-      nsprefix = nsprefix_in || ':';
+      nsprefix := 'gml:';
     END IF;
+  ELSIF nsprefix_in = '' THEN
+    nsprefix := '';
+  ELSE
+    nsprefix := nsprefix_in || ':';
   END IF;
 
   gml := '<' || nsprefix || 'Face ' || nsprefix
-    || 'id="' || idprefix || 'F' || face_id || '">';
+    || 'id="' || COALESCE(idprefix, '') || 'F' || face_id || '">';
 
   -- Construct the face geometry, then for each polygon:
-  FOR rec IN SELECT (ST_DumpRings((ST_Dump(ST_ForceRHR(
-    public.ST_GetFaceGeometry(toponame, face_id)))).geom)).geom
+  FOR rec IN SELECT (public.ST_DumpRings((public.ST_Dump(public.ST_ForceRHR(
+    topology.ST_GetFaceGeometry(toponame, face_id)))).geom)).geom
   LOOP
 
       -- Contents of a directed face are the list of edges
       -- that cover the specific ring
-      bounds = ST_Boundary(rec.geom);
+      bounds = public.ST_Boundary(rec.geom);
 
       FOR rec2 IN EXECUTE
-        'SELECT e.*, ST_LineLocatePoint($1'
-        || ', ST_LineInterpolatePoint(e.geom, 0.2)) as pos'
-        || ', ST_LineLocatePoint($1'
-        || ', ST_LineInterpolatePoint(e.geom, 0.8)) as pos2 FROM '
+        'SELECT e.*, public.ST_LineLocatePoint($1'
+        || ', public.ST_LineInterpolatePoint(e.geom, 0.2)) as pos'
+        || ', public.ST_LineLocatePoint($1'
+        || ', public.ST_LineInterpolatePoint(e.geom, 0.8)) as pos2 FROM '
         || quote_ident(toponame)
         || '.edge e WHERE ( e.left_face = $2'
         || ' OR e.right_face = $2'
-        || ') AND ST_Covers($1'
+        || ') AND public.ST_Covers($1'
         || ', e.geom) ORDER BY pos'
         USING bounds, face_id
       LOOP
@@ -221,14 +243,17 @@ BEGIN
 
         -- Do visited bookkeeping if visitedTable was given
         IF visitedTable IS NOT NULL THEN
-
-          EXECUTE 'SELECT true FROM '
-            || visitedTable::text
-            || ' WHERE element_type = 2 AND element_id = '
-            || rec2.edge_id LIMIT 1 INTO visited;
+          BEGIN
+            EXECUTE 'SELECT true FROM '
+              || visitedTable::text
+              || ' WHERE element_type = 2 AND element_id = '
+              || rec2.edge_id || ' LIMIT 1' INTO visited;
+          EXCEPTION WHEN NO_DATA_FOUND THEN
+            visited := NULL;
+          END;
           IF visited THEN
             -- Use xlink:href if visited
-            gml = gml || ' xlink:href="#' || idprefix || 'E'
+            gml = gml || ' xlink:href="#' || COALESCE(idprefix, '') || 'E'
                       || rec2.edge_id || '" />';
             CONTINUE;
           ELSE
@@ -242,7 +267,7 @@ BEGIN
 
         gml = gml || '>';
 
-        gml = gml || public._AsGMLEdge(rec2.edge_id, rec2.start_node,
+        gml = gml || topology._AsGMLEdge(rec2.edge_id, rec2.start_node,
                                         rec2.end_node, rec2.geom,
                                         visitedTable, nsprefix_in,
                                         prec, options, idprefix, gmlver);
@@ -266,7 +291,7 @@ LANGUAGE 'plpgsql' VOLATILE; -- writes into visited table
 -- text AsGML(TopoGeometry, nsprefix, precision, options, visitedTable, idprefix, gmlver)
 --
 -- }{
-CREATE OR REPLACE FUNCTION public.AsGML(tg public.TopoGeometry, nsprefix_in text, precision_in int, options_in int, visitedTable regclass, idprefix text, gmlver int)
+CREATE OR REPLACE FUNCTION topology.AsGML(tg topology.TopoGeometry, nsprefix_in text, precision_in int, options_in int, visitedTable regclass, idprefix text, gmlver int)
   RETURNS text
 AS
 $$
@@ -282,13 +307,17 @@ DECLARE
   rec2 RECORD;
 BEGIN
 
-  nsprefix := 'gml:';
-  IF nsprefix_in IS NOT NULL THEN
-    IF nsprefix_in = '' THEN
-      nsprefix = nsprefix_in;
+  -- See _AsGMLNode() for openGauss A-mode ('' IS NULL) vs PG-mode handling.
+  IF nsprefix_in IS NULL THEN
+    IF '' IS NULL THEN
+      nsprefix := '';
     ELSE
-      nsprefix = nsprefix_in || ':';
+      nsprefix := 'gml:';
     END IF;
+  ELSIF nsprefix_in = '' THEN
+    nsprefix := '';
+  ELSE
+    nsprefix := nsprefix_in || ':';
   END IF;
 
   precision := 15;
@@ -302,11 +331,11 @@ BEGIN
   END IF;
 
   -- Get topology name (for subsequent queries)
-  SELECT name FROM public.topology into toponame
+  SELECT name FROM topology.topology into toponame
               WHERE id = tg.topology_id;
 
   -- Puntual TopoGeometry
-  IF tg.type_ = 1 THEN
+  IF tg.type = 1 THEN
     gml = '<' || nsprefix || 'TopoPoint>';
     -- For each defining node, print a directedNode
     FOR rec IN  EXECUTE 'SELECT r.element_id, n.geom from '
@@ -318,12 +347,16 @@ BEGIN
       gml = gml || '<' || nsprefix || 'directedNode';
       -- Do visited bookkeeping if visitedTable was given
       IF visitedTable IS NOT NULL THEN
-        EXECUTE 'SELECT true FROM '
-                || visitedTable::text
-                || ' WHERE element_type = 1 AND element_id = '
-                || rec.element_id LIMIT 1 INTO visited;
+        BEGIN
+          EXECUTE 'SELECT true FROM '
+                  || visitedTable::text
+                  || ' WHERE element_type = 1 AND element_id = '
+                  || rec.element_id || ' LIMIT 1' INTO visited;
+        EXCEPTION WHEN NO_DATA_FOUND THEN
+          visited := NULL;
+        END;
         IF visited IS NOT NULL THEN
-          gml = gml || ' xlink:href="#' || idprefix || 'N' || rec.element_id || '" />';
+          gml = gml || ' xlink:href="#' || COALESCE(idprefix, '') || 'N' || rec.element_id || '" />';
           CONTINUE;
         ELSE
           -- Mark as visited
@@ -333,24 +366,24 @@ BEGIN
         END IF;
       END IF;
       gml = gml || '>';
-      gml = gml || public._AsGMLNode(rec.element_id, rec.geom, nsprefix_in, precision, options, idprefix, gmlver);
+      gml = gml || topology._AsGMLNode(rec.element_id, rec.geom, nsprefix_in, precision, options, idprefix, gmlver);
       gml = gml || '</' || nsprefix || 'directedNode>';
     END LOOP;
     gml = gml || '</' || nsprefix || 'TopoPoint>';
     RETURN gml;
 
-  ELSIF tg.type_ = 2 THEN -- lineal
+  ELSIF tg.type = 2 THEN -- lineal
     gml = '<' || nsprefix || 'TopoCurve>';
 
-    FOR rec IN SELECT (ST_Dump(public.Geometry(tg))).geom
+    FOR rec IN SELECT (public.ST_Dump(topology.Geometry(tg))).geom
     LOOP
       FOR rec2 IN EXECUTE
-        'SELECT e.*, ST_LineLocatePoint($1'
-        || ', ST_LineInterpolatePoint(e.geom, 0.2)) as pos'
-        || ', ST_LineLocatePoint($1'
-        || ', ST_LineInterpolatePoint(e.geom, 0.8)) as pos2 FROM '
+        'SELECT e.*, public.ST_LineLocatePoint($1'
+        || ', public.ST_LineInterpolatePoint(e.geom, 0.2)) as pos'
+        || ', public.ST_LineLocatePoint($1'
+        || ', public.ST_LineInterpolatePoint(e.geom, 0.8)) as pos2 FROM '
         || quote_ident(toponame)
-        || '.edge e WHERE ST_Covers($1'
+        || '.edge e WHERE public.ST_Covers($1'
         || ', e.geom) ORDER BY pos'
         -- TODO: add relation to the conditional, to reduce load ?
         USING rec.geom
@@ -366,14 +399,17 @@ BEGIN
 
         -- Do visited bookkeeping if visitedTable was given
         IF visitedTable IS NOT NULL THEN
-
-          EXECUTE 'SELECT true FROM '
-            || visitedTable::text
-            || ' WHERE element_type = 2 AND element_id = '
-            || rec2.edge_id LIMIT 1 INTO visited;
+          BEGIN
+            EXECUTE 'SELECT true FROM '
+              || visitedTable::text
+              || ' WHERE element_type = 2 AND element_id = '
+              || rec2.edge_id || ' LIMIT 1' INTO visited;
+          EXCEPTION WHEN NO_DATA_FOUND THEN
+            visited := NULL;
+          END;
           IF visited THEN
             -- Use xlink:href if visited
-            gml = gml || ' xlink:href="#' || idprefix || 'E' || rec2.edge_id || '" />';
+            gml = gml || ' xlink:href="#' || COALESCE(idprefix, '') || 'E' || rec2.edge_id || '" />';
             CONTINUE;
           ELSE
             -- Mark as visited otherwise
@@ -386,7 +422,7 @@ BEGIN
 
         gml = gml || '>';
 
-        gml = gml || public._AsGMLEdge(rec2.edge_id,
+        gml = gml || topology._AsGMLEdge(rec2.edge_id,
                                         rec2.start_node,
                                         rec2.end_node, rec2.geom,
                                         visitedTable,
@@ -400,7 +436,7 @@ BEGIN
     gml = gml || '</' || nsprefix || 'TopoCurve>';
     return gml;
 
-  ELSIF tg.type_ = 3 THEN -- areal
+  ELSIF tg.type = 3 THEN -- areal
     gml = '<' || nsprefix || 'TopoSurface>';
 
     -- For each defining face, print a directedFace
@@ -413,12 +449,16 @@ BEGIN
       gml = gml || '<' || nsprefix || 'directedFace';
       -- Do visited bookkeeping if visitedTable was given
       IF visitedTable IS NOT NULL THEN
-        EXECUTE 'SELECT true FROM '
-                || visitedTable::text
-                || ' WHERE element_type = 3 AND element_id = '
-                || rec.face_id LIMIT 1 INTO visited;
+        BEGIN
+          EXECUTE 'SELECT true FROM '
+                  || visitedTable::text
+                  || ' WHERE element_type = 3 AND element_id = '
+                  || rec.face_id || ' LIMIT 1' INTO visited;
+        EXCEPTION WHEN NO_DATA_FOUND THEN
+          visited := NULL;
+        END;
         IF visited IS NOT NULL THEN
-          gml = gml || ' xlink:href="#' || idprefix || 'F' || rec.face_id || '" />';
+          gml = gml || ' xlink:href="#' || COALESCE(idprefix, '') || 'F' || rec.face_id || '" />';
           CONTINUE;
         ELSE
           -- Mark as visited
@@ -428,7 +468,7 @@ BEGIN
         END IF;
       END IF;
       gml = gml || '>';
-      gml = gml || public._AsGMLFace(toponame, rec.face_id, visitedTable,
+      gml = gml || topology._AsGMLFace(toponame, rec.face_id, visitedTable,
                                        nsprefix_in, precision,
                                        options, idprefix, gmlver);
       gml = gml || '</' || nsprefix || 'directedFace>';
@@ -436,7 +476,7 @@ BEGIN
     gml = gml || '</' || nsprefix || 'TopoSurface>';
     RETURN gml;
 
-  ELSIF tg.type_ = 4 THEN -- collection
+  ELSIF tg.type = 4 THEN -- collection
     RAISE EXCEPTION 'Collection TopoGeometries are not supported by AsGML';
 
   END IF;
@@ -456,11 +496,11 @@ LANGUAGE 'plpgsql' VOLATILE; -- writes into visited table
 --            idprefix)
 --
 -- }{
-CREATE OR REPLACE FUNCTION public.AsGML(tg public.TopoGeometry,nsprefix text, prec int, options int, visitedTable regclass, idprefix text)
+CREATE OR REPLACE FUNCTION topology.AsGML(tg topology.TopoGeometry,nsprefix text, prec int, options int, visitedTable regclass, idprefix text)
   RETURNS text
 AS
 $$
- SELECT public.AsGML($1, $2, $3, $4, $5, $6, 3);
+ SELECT topology.AsGML($1, $2, $3, $4, $5, $6, 3);
 $$
 LANGUAGE 'sql' VOLATILE; -- writes into visited table
 --} AsGML(TopoGeometry, nsprefix, precision, options, visitedTable, idprefix)
@@ -472,10 +512,10 @@ LANGUAGE 'sql' VOLATILE; -- writes into visited table
 -- text AsGML(TopoGeometry, nsprefix, precision, options, visitedTable)
 --
 -- }{
-CREATE OR REPLACE FUNCTION public.AsGML(tg public.TopoGeometry, nsprefix text, prec int, options int, vis regclass)
+CREATE OR REPLACE FUNCTION topology.AsGML(tg topology.TopoGeometry, nsprefix text, prec int, options int, vis regclass)
   RETURNS text AS
 $$
- SELECT public.AsGML($1, $2, $3, $4, $5, '');
+ SELECT topology.AsGML($1, $2, $3, $4, $5, '');
 $$ LANGUAGE 'sql' VOLATILE; -- writes into visited table
 -- } AsGML(TopoGeometry, nsprefix, precision, options)
 
@@ -486,10 +526,10 @@ $$ LANGUAGE 'sql' VOLATILE; -- writes into visited table
 -- text AsGML(TopoGeometry, nsprefix, precision, options)
 --
 -- }{
-CREATE OR REPLACE FUNCTION public.AsGML(tg public.TopoGeometry, nsprefix text, prec int, opts int)
+CREATE OR REPLACE FUNCTION topology.AsGML(tg topology.TopoGeometry, nsprefix text, prec int, opts int)
   RETURNS text AS
 $$
- SELECT public.AsGML($1, $2, $3, $4, NULL);
+ SELECT topology.AsGML($1, $2, $3, $4, NULL);
 $$ LANGUAGE 'sql' STABLE; -- does NOT write into visited table
 -- } AsGML(TopoGeometry, nsprefix, precision, options)
 
@@ -500,10 +540,10 @@ $$ LANGUAGE 'sql' STABLE; -- does NOT write into visited table
 -- text AsGML(TopoGeometry, nsprefix)
 --
 -- }{
-CREATE OR REPLACE FUNCTION public.AsGML(tg public.TopoGeometry, nsprefix text)
+CREATE OR REPLACE FUNCTION topology.AsGML(tg topology.TopoGeometry, nsprefix text)
   RETURNS text AS
 $$
- SELECT public.AsGML($1, $2, 15, 1, NULL);
+ SELECT topology.AsGML($1, $2, 15, 1, NULL);
 $$ LANGUAGE 'sql' STABLE; -- does NOT write into visited table
 -- } AsGML(TopoGeometry, nsprefix)
 
@@ -514,10 +554,10 @@ $$ LANGUAGE 'sql' STABLE; -- does NOT write into visited table
 -- text AsGML(TopoGeometry, visited_table)
 --
 -- }{
-CREATE OR REPLACE FUNCTION public.AsGML(tg public.TopoGeometry, visitedTable regclass)
+CREATE OR REPLACE FUNCTION topology.AsGML(tg topology.TopoGeometry, visitedTable regclass)
   RETURNS text AS
 $$
- SELECT public.AsGML($1, 'gml', 15, 1, $2);
+ SELECT topology.AsGML($1, 'gml', 15, 1, $2);
 $$ LANGUAGE 'sql' VOLATILE; -- writes into visited table
 -- } AsGML(TopoGeometry, visited_table)
 
@@ -528,10 +568,10 @@ $$ LANGUAGE 'sql' VOLATILE; -- writes into visited table
 -- text AsGML(TopoGeometry, visited_table, nsprefix)
 --
 -- }{
-CREATE OR REPLACE FUNCTION public.AsGML(tg public.TopoGeometry, visitedTable regclass, nsprefix text)
+CREATE OR REPLACE FUNCTION topology.AsGML(tg topology.TopoGeometry, visitedTable regclass, nsprefix text)
   RETURNS text AS
 $$
- SELECT public.AsGML($1, $3, 15, 1, $2);
+ SELECT topology.AsGML($1, $3, 15, 1, $2);
 $$ LANGUAGE 'sql' VOLATILE; -- writes into visited table
 -- } AsGML(TopoGeometry, visited_table, nsprefix)
 
@@ -542,10 +582,10 @@ $$ LANGUAGE 'sql' VOLATILE; -- writes into visited table
 -- text AsGML(TopoGeometry)
 --
 -- }{
-CREATE OR REPLACE FUNCTION public.AsGML(tg public.TopoGeometry)
+CREATE OR REPLACE FUNCTION topology.AsGML(tg topology.TopoGeometry)
   RETURNS text AS
 $$
- SELECT public.AsGML($1, 'gml');
+ SELECT topology.AsGML($1, 'gml');
 $$ LANGUAGE 'sql' STABLE; -- does NOT write into visited table
 -- } AsGML(TopoGeometry)
 

@@ -17,7 +17,7 @@
 --  the given TopoGeometry
 --
 -- }{
-CREATE OR REPLACE FUNCTION public.ST_Simplify(tg public.TopoGeometry, tolerance float8)
+CREATE OR REPLACE FUNCTION topology.ST_Simplify(tg topology.TopoGeometry, tolerance float8)
   RETURNS geometry
 AS
 $$
@@ -30,21 +30,29 @@ DECLARE
 BEGIN
 
   -- Get topology information
-  SELECT id, name FROM public.topology
-    INTO topology_info
-    WHERE id = tg.topology_id;
-  IF NOT FOUND THEN
-      RAISE EXCEPTION 'No topology with id "%" in public.topology', tg.topology_id;
-  END IF;
+  BEGIN
+    SELECT id, name FROM topology.topology
+      INTO topology_info
+      WHERE id = tg.topology_id;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'No topology with id "%" in topology.topology', tg.topology_id;
+    END IF;
+  EXCEPTION WHEN NO_DATA_FOUND THEN
+      RAISE EXCEPTION 'No topology with id "%" in topology.topology', tg.topology_id;
+  END;
 
   -- Get layer info
-  SELECT * FROM public.layer
-    WHERE topology_id = tg.topology_id
-    AND layer_id = tg.layer_id
-    INTO layer_info;
-  IF NOT FOUND THEN
+  BEGIN
+    SELECT * FROM topology.layer
+      WHERE topology_id = tg.topology_id
+      AND layer_id = tg.layer_id
+      INTO layer_info;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Could not find TopoGeometry layer % in topology %', tg.layer_id, tg.topology_id;
+    END IF;
+  EXCEPTION WHEN NO_DATA_FOUND THEN
     RAISE EXCEPTION 'Could not find TopoGeometry layer % in topology %', tg.layer_id, tg.topology_id;
-  END IF;
+  END;
 
   --
   -- If this feature layer is on any level > 0 we will
@@ -54,14 +62,18 @@ BEGIN
   IF layer_info.level > 0 THEN -- {
 
     -- Get child layer info
-    SELECT * FROM public.layer WHERE layer_id = layer_info.child_id
-      AND topology_id = tg.topology_id
-      INTO child_layer_info;
-    IF NOT FOUND THEN
+    BEGIN
+      SELECT * FROM topology.layer WHERE layer_id = layer_info.child_id
+        AND topology_id = tg.topology_id
+        INTO child_layer_info;
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'Invalid layer % in topology % (unexistent child layer %)', tg.layer_id, tg.topology_id, layer_info.child_id;
+      END IF;
+    EXCEPTION WHEN NO_DATA_FOUND THEN
       RAISE EXCEPTION 'Invalid layer % in topology % (unexistent child layer %)', tg.layer_id, tg.topology_id, layer_info.child_id;
-    END IF;
+    END;
 
-    sql := 'SELECT st_multi(st_union(public.ST_Simplify('
+    sql := 'SELECT public.st_multi(public.st_union(topology.ST_Simplify('
       || quote_ident(child_layer_info.feature_column)
       || ',' || tolerance || '))) as geom FROM '
       || quote_ident(child_layer_info.schema_name) || '.'
@@ -80,11 +92,11 @@ BEGIN
     RAISE DEBUG '%', sql;
     EXECUTE sql INTO geom;
 
-  ELSIF tg.type_ = 3 THEN -- [multi]polygon -- }{
+  ELSIF tg.type = 3 THEN -- [multi]polygon -- }{
 
     -- TODO: use ST_GetFaceEdges
     -- TODO: is st_unaryunion needed?
-    sql := 'SELECT st_multi(st_unaryunion(ST_BuildArea(ST_Node(ST_Collect(ST_Simplify(geom, '
+    sql := 'SELECT public.st_multi(public.st_unaryunion(public.ST_BuildArea(public.ST_Node(public.ST_Collect(public.ST_Simplify(geom, '
       || tolerance || ')))))) as geom FROM '
       || quote_ident(topology_info.name)
       || '.edge_data e, '
@@ -97,10 +109,10 @@ BEGIN
     RAISE DEBUG '%', sql;
     EXECUTE sql INTO geom;
 
-  ELSIF tg.type_ = 2 THEN -- [multi]line -- }{
+  ELSIF tg.type = 2 THEN -- [multi]line -- }{
 
     sql :=
-      'SELECT st_multi(ST_LineMerge(ST_Node(ST_Collect(ST_Simplify(e.geom,'
+      'SELECT public.st_multi(public.ST_LineMerge(public.ST_Node(public.ST_Collect(public.ST_Simplify(e.geom,'
       || tolerance || '))))) as g FROM '
       || quote_ident(topology_info.name) || '.edge e, '
       || quote_ident(topology_info.name) || '.relation r '
@@ -110,16 +122,16 @@ BEGIN
       || ' AND abs(r.element_id) = e.edge_id';
     EXECUTE sql INTO geom;
 
-  ELSIF tg.type_ = 1 THEN -- [multi]point -- }{
+  ELSIF tg.type = 1 THEN -- [multi]point -- }{
 
     -- Can't simplify points...
-    geom := public.Geometry(tg);
+    geom := topology.Geometry(tg);
 
-  ELSIF tg.type_ = 4 THEN -- mixed collection -- }{
+  ELSIF tg.type = 4 THEN -- mixed collection -- }{
 
    sql := 'WITH areas AS ( '
-      || 'SELECT st_multi(st_union(ST_BuildArea(ST_Node(ST_Collect(ST_Simplify(geom, '
-      || tolerance || ')))) as geom FROM '
+      || 'SELECT public.st_multi(public.st_unaryunion(public.ST_BuildArea(public.ST_Node(public.ST_Collect(public.ST_Simplify(geom, '
+      || tolerance || ')))))) as g FROM '
       || quote_ident(topology_info.name)
       || '.edge_data e, '
       || quote_ident(topology_info.name)
@@ -129,7 +141,7 @@ BEGIN
       || ' AND r.layer_id = ' || tg.layer_id
       || ' AND element_type = 3 ), '
       || 'lines AS ( '
-      || 'SELECT st_multi(ST_LineMerge(ST_Collect(ST_Simplify(e.geom,'
+      || 'SELECT public.st_multi(public.ST_LineMerge(public.ST_Collect(public.ST_Simplify(e.geom,'
       || tolerance || ')))) as g FROM '
       || quote_ident(topology_info.name) || '.edge e, '
       || quote_ident(topology_info.name) || '.relation r '
@@ -137,7 +149,7 @@ BEGIN
       || ' AND r.layer_id = ' || tg.layer_id
       || ' AND r.element_type = 2 '
       || ' AND abs(r.element_id) = e.edge_id ), '
-      || ' points as ( SELECT st_union(n.geom) as g FROM '
+      || ' points as ( SELECT public.st_union(n.geom) as g FROM '
       || quote_ident(topology_info.name) || '.node n, '
       || quote_ident(topology_info.name) || '.relation r '
       || ' WHERE r.topogeo_id = ' || tg.id
@@ -146,12 +158,12 @@ BEGIN
       || ' AND r.element_id = n.node_id ), '
       || ' un as ( SELECT g FROM areas UNION ALL SELECT g FROM lines '
       || '          UNION ALL SELECT g FROM points ) '
-      || 'SELECT ST_Multi(ST_Collect(g)) FROM un';
+      || 'SELECT public.ST_Multi(public.ST_Collect(g)) FROM un';
     EXECUTE sql INTO geom;
 
   ELSE -- }{
 
-    RAISE EXCEPTION 'Invalid TopoGeometries (unknown type %)', tg.type_;
+    RAISE EXCEPTION 'Invalid TopoGeometries (unknown type %)', tg.type;
 
   END IF; -- }
 

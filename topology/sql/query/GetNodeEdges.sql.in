@@ -19,15 +19,15 @@
 --
 -- GetNodeEdges(atopology, anode)
 --
-CREATE OR REPLACE FUNCTION public.GetNodeEdges(atopology varchar, anode int)
-	RETURNS SETOF public.GetFaceEdges_ReturnType
+CREATE OR REPLACE FUNCTION topology.GetNodeEdges(atopology varchar, anode int)
+	RETURNS SETOF topology.GetFaceEdges_ReturnType
 AS
 $BODY$
 DECLARE
   curedge int;
   nextedge int;
   rec RECORD;
-  retrec public.GetFaceEdges_ReturnType;
+  retrec topology.GetFaceEdges_ReturnType;
   n int;
   sql text;
 BEGIN
@@ -40,20 +40,20 @@ BEGIN
           edge_id,
           start_node,
           end_node,
-          ST_RemoveRepeatedPoints(geom) as geom
+          public.ST_RemoveRepeatedPoints(geom) as geom
         FROM %1$I.edge_data
         WHERE start_node = $1
         or end_node = $1
       )
       SELECT
         edge_id,
-        ST_Azimuth(ST_StartPoint(geom), ST_PointN(geom, 2)) as az
+        public.ST_Azimuth(public.ST_StartPoint(geom), public.ST_PointN(geom, 2)) as az
       FROM incident_edges
       WHERE start_node = $1
         UNION ALL
       SELECT
         -edge_id,
-        ST_Azimuth(ST_EndPoint(geom), ST_PointN(geom, ST_NumPoints(geom)-1))
+        public.ST_Azimuth(public.ST_EndPoint(geom), public.ST_PointN(geom, public.ST_NumPoints(geom)-1))
       FROM incident_edges
       WHERE end_node = $1
       ORDER BY az

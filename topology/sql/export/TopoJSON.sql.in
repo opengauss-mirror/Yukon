@@ -26,7 +26,7 @@
 -- http://github.com/mbostock/topojson-specification/blob/master/README.md
 --
 -- }{
-CREATE OR REPLACE FUNCTION public.AsTopoJSON(tg public.TopoGeometry, edgeMapTable regclass)
+CREATE OR REPLACE FUNCTION topology.AsTopoJSON(tg topology.TopoGeometry, edgeMapTable regclass)
   RETURNS text AS
 $$
 DECLARE
@@ -41,12 +41,12 @@ DECLARE
   ringtxt TEXT[];
   comptxt TEXT[];
   edges_found BOOLEAN;
-  old_search_path TEXT;
   all_faces int[];
   faces int[];
   shell_faces int[];
   visited_edges int[];
   looking_for_holes BOOLEAN;
+  tmp_tbl TEXT;
 BEGIN
 
   IF tg IS NULL THEN
@@ -54,26 +54,26 @@ BEGIN
   END IF;
 
   -- Get topology name (for subsequent queries)
-  SELECT name FROM public.topology into toponame
+  SELECT name FROM topology.topology into toponame
               WHERE id = tg.topology_id;
 
   -- TODO: implement scale ?
 
   -- Puntal TopoGeometry, simply delegate to AsGeoJSON
-  IF tg.type_ = 1 THEN
-    json := ST_AsGeoJSON(public.Geometry(tg));
+  IF tg.type = 1 THEN
+    json := public.ST_AsGeoJSON(topology.Geometry(tg));
     return json;
-  ELSIF tg.type_ = 2 THEN -- lineal
+  ELSIF tg.type = 2 THEN -- lineal
 
-    FOR rec IN SELECT (ST_Dump(public.Geometry(tg))).geom
+    FOR rec IN SELECT (public.ST_Dump(topology.Geometry(tg))).geom
     LOOP -- {
 
-      sql := 'SELECT e.*, ST_LineLocatePoint($1'
-            || ', ST_LineInterpolatePoint(e.geom, 0.2)) as pos'
-            || ', ST_LineLocatePoint($1'
-            || ', ST_LineInterpolatePoint(e.geom, 0.8)) as pos2 FROM '
+      sql := 'SELECT e.*, public.ST_LineLocatePoint($1'
+            || ', public.ST_LineInterpolatePoint(e.geom, 0.2)) as pos'
+            || ', public.ST_LineLocatePoint($1'
+            || ', public.ST_LineInterpolatePoint(e.geom, 0.8)) as pos2 FROM '
             || quote_ident(toponame)
-            || '.edge e WHERE ST_Covers($1'
+            || '.edge e WHERE public.ST_Covers($1'
             || ', e.geom) ORDER BY pos';
             -- TODO: add relation to the conditional, to reduce load ?
       FOR rec2 IN EXECUTE sql USING rec.geom
@@ -81,7 +81,11 @@ BEGIN
 
         IF edgeMapTable IS NOT NULL THEN
           sql := 'SELECT arc_id-1 FROM ' || edgeMapTable::text || ' WHERE edge_id = $1';
-          EXECUTE sql INTO arcid USING rec2.edge_id;
+          BEGIN
+            EXECUTE sql INTO arcid USING rec2.edge_id;
+          EXCEPTION WHEN NO_DATA_FOUND THEN
+            arcid := NULL;
+          END;
           IF arcid IS NULL THEN
             EXECUTE 'INSERT INTO ' || edgeMapTable::text
               || '(edge_id) VALUES ($1) RETURNING arc_id-1'
@@ -109,15 +113,12 @@ BEGIN
 
     return json;
 
-  ELSIF tg.type_ = 3 THEN -- areal
+  ELSIF tg.type = 3 THEN -- areal
 
     json := '{ "type": "MultiPolygon", "arcs": [';
 
-    EXECUTE 'SHOW search_path' INTO old_search_path;
-    EXECUTE 'SET search_path TO ' || quote_ident(toponame) || ',' || old_search_path;
-
     SELECT array_agg(id) as f
-    FROM ( SELECT (public.GetTopoGeomElements(tg))[1] as id ) as f
+    FROM ( SELECT (topology.GetTopoGeomElements(tg))[1] as id ) as f
     INTO all_faces;
 
 #ifdef POSTGIS_TOPOLOGY_DEBUG
@@ -128,28 +129,31 @@ BEGIN
     faces := all_faces;
     looking_for_holes := false;
     shell_faces := ARRAY[]::int[];
+    tmp_tbl := '_postgis_topology_tj_' || substr(md5(clock_timestamp()::text || random()::text), 1, 12);
 
-    CREATE TEMP TABLE _postgis_topology_astopojson_tmp_edges
-    ON COMMIT DROP
-    AS
-    SELECT
-         ROW_NUMBER() OVER (
-            ORDER BY
-              ST_XMin(e.geom),
-              ST_YMin(e.geom),
-              edge_id
-         ) leftmost_index,
-         e.edge_id,
-         e.left_face,
-         e.right_face,
-         e.next_right_edge,
-         e.next_left_edge
-    FROM edge e
-    WHERE
-         ( e.left_face = ANY ( all_faces ) OR
-           e.right_face = ANY ( all_faces ) )
-    ;
-    CREATE INDEX on _postgis_topology_astopojson_tmp_edges (edge_id);
+    EXECUTE format(
+      $sql$
+      CREATE TEMP TABLE %1$I
+      ON COMMIT DELETE ROWS
+      AS
+      SELECT
+           ROW_NUMBER() OVER (
+              ORDER BY
+                public.ST_XMin(e.geom),
+                public.ST_YMin(e.geom),
+                edge_id
+           ) leftmost_index,
+           e.edge_id,
+           e.left_face,
+           e.right_face,
+           e.next_right_edge,
+           e.next_left_edge
+      FROM %2$I.edge e
+      WHERE
+           ( e.left_face = ANY ( $1 ) OR
+             e.right_face = ANY ( $1 ) )
+      $sql$, tmp_tbl, toponame) USING all_faces;
+    EXECUTE format('CREATE INDEX ON pg_temp.%I (edge_id)', tmp_tbl);
 
     LOOP -- { until all edges were visited
 
@@ -161,15 +165,16 @@ BEGIN
         CASE WHEN looking_for_holes THEN 'hole' ELSE 'shell' END, faces;
 #endif
 
-      FOR rec in -- {
+      FOR rec IN EXECUTE format( -- {
+$sql$
 WITH RECURSIVE
 _edges AS (
   SELECT
      *,
-     left_face = ANY ( faces ) as lf,
-     right_face = ANY ( faces ) as rf
+     left_face = ANY ( $1 ) as lf,
+     right_face = ANY ( $1 ) as rf
   FROM
-    _postgis_topology_astopojson_tmp_edges
+    pg_temp.%1$I
 ),
 _leftmost_non_dangling_edge AS (
   SELECT e.edge_id
@@ -221,6 +226,7 @@ _edgepath AS (
 SELECT abs(signed_edge_id) as edge_id, signed_edge_id, dangling,
         lf, rf, left_face, right_face
 FROM _edgepath
+$sql$, tmp_tbl) USING faces
       -- }
 
       LOOP  -- { over recursive query
@@ -252,7 +258,11 @@ FROM _edgepath
 
         IF edgeMapTable IS NOT NULL THEN
           sql := 'SELECT arc_id-1 FROM ' || edgeMapTable::text || ' WHERE edge_id = $1';
-          EXECUTE sql INTO arcid USING rec.edge_id;
+          BEGIN
+            EXECUTE sql INTO arcid USING rec.edge_id;
+          EXCEPTION WHEN NO_DATA_FOUND THEN
+            arcid := NULL;
+          END;
           IF arcid IS NULL THEN
             EXECUTE 'INSERT INTO ' || edgeMapTable::text
               || '(edge_id) VALUES ($1) RETURNING arc_id-1'
@@ -275,8 +285,10 @@ FROM _edgepath
 
       END LOOP; -- } over recursive query
 
-      DELETE from _postgis_topology_astopojson_tmp_edges
-      WHERE edge_id = ANY (visited_edges);
+      EXECUTE format(
+        'DELETE FROM pg_temp.%I WHERE edge_id = ANY ( $1 )',
+        tmp_tbl
+      ) USING visited_edges;
       visited_edges := ARRAY[]::int[];
 
 #ifdef POSTGIS_TOPOLOGY_DEBUG
@@ -313,13 +325,11 @@ FROM _edgepath
 
     END LOOP; -- }
 
-    DROP TABLE _postgis_topology_astopojson_tmp_edges;
+    EXECUTE format('DROP TABLE pg_temp.%I', tmp_tbl);
 
     json := json || array_to_string(comptxt, ',') || ']}';
 
-    EXECUTE 'SET search_path TO ' || old_search_path;
-
-  ELSIF tg.type_ = 4 THEN -- collection
+  ELSIF tg.type = 4 THEN -- collection
     RAISE EXCEPTION 'Collection TopoGeometries are not supported by AsTopoJSON';
 
   END IF;

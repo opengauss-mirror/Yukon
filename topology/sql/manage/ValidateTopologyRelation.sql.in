@@ -17,14 +17,13 @@
 --   - Referenced element does not exist
 --   - Same element listed twice
 --
-CREATE OR REPLACE FUNCTION public.ValidateTopologyRelation(toponame varchar)
+CREATE OR REPLACE FUNCTION topology.ValidateTopologyRelation(toponame varchar)
 RETURNS TABLE(error text, layer_id int, topogeo_id int, element_id int)
 AS
 $BODY$
 DECLARE
   layerrec RECORD;
   rel RECORD;
-  search_path_backup text;
 BEGIN
   IF NOT EXISTS (
     SELECT oid
@@ -37,31 +36,29 @@ BEGIN
 
   IF NOT EXISTS (
     SELECT id
-    FROM public.topology
+    FROM topology.topology
     WHERE name = toponame
   )
   THEN
-    RAISE WARNING 'Topology % is not registered in public.topology', toponame;
+    RAISE WARNING 'Topology % is not registered in topology.topology', toponame;
   END IF;
 
-  EXECUTE 'SHOW search_path' INTO search_path_backup;
-  EXECUTE 'SET search_PATH TO ' || quote_ident(toponame) || ','
-                                || search_path_backup;
-
-  FOR layerrec IN SELECT * FROM public.layer
+  FOR layerrec IN SELECT * FROM topology.layer
   LOOP --{
     IF layerrec.child_id IS NULL
     THEN --{ Layer is simple
 
       -- Check that all referenced nodes exist
-      FOR rel IN
-        SELECT r.layer_id, r.topogeo_id, r.element_id
-        FROM relation r
-        WHERE r.layer_id = layerrec.layer_id
-        AND r.element_type = 1
-        AND r.element_id NOT IN (
-          SELECT node_id FROM node
-        )
+      FOR rel IN EXECUTE format(
+        $sql$
+          SELECT r.layer_id, r.topogeo_id, r.element_id
+          FROM %I.relation r
+          WHERE r.layer_id = $1
+          AND r.element_type = 1
+          AND r.element_id NOT IN (
+            SELECT node_id FROM %I.node
+          )
+        $sql$, toponame, toponame) USING layerrec.layer_id
       LOOP
         error := 'TopoGeometry references unexistent node';
         layer_id := rel.layer_id;
@@ -71,14 +68,16 @@ BEGIN
       END LOOP;
 
       -- Check that all referenced edges exist
-      FOR rel IN
-        SELECT r.layer_id, r.topogeo_id, r.element_id
-        FROM relation r
-        WHERE r.layer_id = layerrec.layer_id
-        AND r.element_type = 2
-        AND abs(r.element_id) NOT IN (
-          SELECT edge_id FROM edge_data
-        )
+      FOR rel IN EXECUTE format(
+        $sql$
+          SELECT r.layer_id, r.topogeo_id, r.element_id
+          FROM %I.relation r
+          WHERE r.layer_id = $1
+          AND r.element_type = 2
+          AND abs(r.element_id) NOT IN (
+            SELECT edge_id FROM %I.edge_data
+          )
+        $sql$, toponame, toponame) USING layerrec.layer_id
       LOOP
         error := 'TopoGeometry references unexistent edge';
         layer_id := rel.layer_id;
@@ -88,14 +87,16 @@ BEGIN
       END LOOP;
 
       -- Check that all referenced faces exist
-      FOR rel IN
-        SELECT r.layer_id, r.topogeo_id, r.element_id
-        FROM relation r
-        WHERE r.layer_id = layerrec.layer_id
-        AND r.element_type = 3
-        AND r.element_id NOT IN (
-          SELECT face_id FROM face
-        )
+      FOR rel IN EXECUTE format(
+        $sql$
+          SELECT r.layer_id, r.topogeo_id, r.element_id
+          FROM %I.relation r
+          WHERE r.layer_id = $1
+          AND r.element_type = 3
+          AND r.element_id NOT IN (
+            SELECT face_id FROM %I.face
+          )
+        $sql$, toponame, toponame) USING layerrec.layer_id
       LOOP
         error := 'TopoGeometry references unexistent face';
         layer_id := rel.layer_id;
@@ -108,15 +109,17 @@ BEGIN
 
       --RAISE DEBUG 'Checking hierarchical layer %', layerrec.layer_id;
 
-      FOR rel IN
-        SELECT r.layer_id, r.topogeo_id, r.element_id
-        FROM relation r
-        WHERE r.layer_id = layerrec.layer_id
-        AND abs(r.element_id) NOT IN (
-          SELECT r2.topogeo_id
-          FROM relation r2
-          WHERE r2.layer_id = layerrec.child_id
-        )
+      FOR rel IN EXECUTE format(
+        $sql$
+          SELECT r.layer_id, r.topogeo_id, r.element_id
+          FROM %I.relation r
+          WHERE r.layer_id = $1
+          AND abs(r.element_id) NOT IN (
+            SELECT r2.topogeo_id
+            FROM %I.relation r2
+            WHERE r2.layer_id = $2
+          )
+        $sql$, toponame, toponame) USING layerrec.layer_id, layerrec.child_id
       LOOP
         error := 'TopoGeometry references unexistent child';
         layer_id := rel.layer_id;
@@ -127,8 +130,6 @@ BEGIN
 
     END IF; --} Layer is hierarchical
   END LOOP; --}
-
-  EXECUTE 'SET search_PATH TO ' || search_path_backup;
 END;
 $BODY$
 LANGUAGE 'plpgsql' VOLATILE STRICT;

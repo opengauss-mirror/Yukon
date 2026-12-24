@@ -16,8 +16,8 @@
 --  Add an element to a TopoGeometry definition
 --
 -- }{
-CREATE OR REPLACE FUNCTION public.TopoGeom_addElement(tg public.TopoGeometry, el public.TopoElement)
-  RETURNS public.TopoGeometry
+CREATE OR REPLACE FUNCTION topology.TopoGeom_addElement(tg topology.TopoGeometry, el topology.TopoElement)
+  RETURNS topology.TopoGeometry
 AS
 $$
 DECLARE
@@ -28,12 +28,12 @@ BEGIN
   -- Get topology name
   BEGIN
     SELECT name
-    FROM public.topology
+    FROM topology.topology
       INTO STRICT toponame WHERE id = topology_id(tg);
   EXCEPTION
     WHEN NO_DATA_FOUND THEN
-      RAISE EXCEPTION 'No topology with name "%" in public.topology',
-        atopology;
+      RAISE EXCEPTION 'No topology with id "%" in topology.topology',
+        topology_id(tg);
   END;
 
   -- Insert new element
@@ -60,8 +60,8 @@ LANGUAGE 'plpgsql' VOLATILE STRICT;
 --  Remove an element from a TopoGeometry definition
 --
 -- }{
-CREATE OR REPLACE FUNCTION public.TopoGeom_remElement(tg public.TopoGeometry, el public.TopoElement)
-  RETURNS public.TopoGeometry
+CREATE OR REPLACE FUNCTION topology.TopoGeom_remElement(tg topology.TopoGeometry, el topology.TopoElement)
+  RETURNS topology.TopoGeometry
 AS
 $$
 DECLARE
@@ -72,12 +72,12 @@ BEGIN
   -- Get topology name
   BEGIN
     SELECT name
-    FROM public.topology
+    FROM topology.topology
       INTO STRICT toponame WHERE id = topology_id(tg);
   EXCEPTION
     WHEN NO_DATA_FOUND THEN
-      RAISE EXCEPTION 'No topology with name "%" in public.topology',
-        atopology;
+      RAISE EXCEPTION 'No topology with id "%" in topology.topology',
+        topology_id(tg);
   END;
 
   -- Delete the element
@@ -105,21 +105,21 @@ LANGUAGE 'plpgsql' VOLATILE STRICT;
 -- for holding components of the type found in the source TopoGeometry)
 --
 -- }{
-CREATE OR REPLACE FUNCTION public.TopoGeom_addTopoGeom(tgt public.TopoGeometry, src public.TopoGeometry)
-  RETURNS public.TopoGeometry
+CREATE OR REPLACE FUNCTION topology.TopoGeom_addTopoGeom(tgt topology.TopoGeometry, src topology.TopoGeometry)
+  RETURNS topology.TopoGeometry
 AS
 $BODY$
 DECLARE
   sql TEXT;
-  topo public.topology;
+  topo topology.topology;
   srcElementTypes int[];
-  srcLayer public.layer;
-  tgtLayer public.layer;
+  srcLayer topology.layer;
+  tgtLayer topology.layer;
   maxElemType int;
 BEGIN
 
   -- Get topology information
-  topo := public.FindTopology(topology_id(src));
+  topo := topology.FindTopology(topology_id(src));
 
 #ifdef POSTGIS_TOPOLOGY_DEBUG
   RAISE DEBUG 'Source TopoGeometry is "%", its topology_id is "%"', src, topo.id;
@@ -133,24 +133,24 @@ BEGIN
   RAISE DEBUG 'Target TopoGeometry is "%"', tgt;
 #endif
 
-  SELECT * FROM public.layer
+  SELECT * FROM topology.layer
   WHERE topology_id = topo.id
     AND layer_id = layer_id(src)
   INTO srcLayer;
 
-  SELECT * FROM public.layer
+  SELECT * FROM topology.layer
   WHERE topology_id = topo.id
     AND layer_id = layer_id(tgt)
   INTO tgtLayer;
 
   -- Check simple/hierarchical compatibility
   IF srcLayer.child_id IS NULL THEN
-    IF srcLayer.child_id IS NOT NULL THEN
-      RAISE EXCEPTION 'Cannot add components of hierarchical TopoGeometry to a non-hierarchical TopoGeometry';
+    IF tgtLayer.child_id IS NOT NULL THEN
+      RAISE EXCEPTION 'Cannot add components of non-hierarchical TopoGeometry to a hierarchical TopoGeometry';
     END IF;
   ELSIF tgtLayer.child_id IS NULL THEN
-      RAISE EXCEPTION 'Cannot add components of non-hierarchical TopoGeometry to a hierarchical TopoGeometry';
-  ELSIF tgtLayer.child_id != srcLayer.childId THEN
+      RAISE EXCEPTION 'Cannot add components of hierarchical TopoGeometry to a non-hierarchical TopoGeometry';
+  ELSIF tgtLayer.child_id != srcLayer.child_id THEN
       RAISE EXCEPTION 'Cannot add components of hierarchical TopoGeometry to a hierarchical TopoGeometry based on different layer';
   END IF;
 
@@ -195,19 +195,19 @@ SELECT array_agg(DISTINCT element_type) FROM inserted
 --    END IF;
 --  END IF;
 
-  RAISE DEBUG 'Target type: %', type_(tgt);
+  RAISE DEBUG 'Target type: %', type(tgt);
   RAISE DEBUG 'Detected source element types: %', srcElementTypes;
 
   -- Check if target TopoGeometry type needs be changed
-  IF type_(tgt) != 4 -- collection TopoGeometry accept anything
+  IF type(tgt) != 4 -- collection TopoGeometry accept anything
   THEN
     IF array_upper(srcElementTypes, 1) > 1
-    OR srcElementTypes[1] != tgt.type_
+    OR srcElementTypes[1] != tgt.type
     THEN
       -- source is mixed-typed or typed differently from
       -- target, so we turn target type to collection
       RAISE DEBUG 'Changing target element type to collection';
-      tgt.type_ = 4;
+      tgt.type = 4;
     END IF;
   END IF;
 

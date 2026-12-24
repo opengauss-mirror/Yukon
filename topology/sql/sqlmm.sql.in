@@ -25,7 +25,7 @@
 --
 -- Type returned by ST_GetFaceEdges
 --
-CREATE TYPE public.GetFaceEdges_ReturnType AS (
+CREATE TYPE topology.GetFaceEdges_ReturnType AS (
   sequence integer,
   edge integer
 );
@@ -38,8 +38,8 @@ CREATE TYPE public.GetFaceEdges_ReturnType AS (
 --
 --
 --
-CREATE OR REPLACE FUNCTION public.ST_GetFaceEdges(toponame varchar, face_id integer)
-  RETURNS SETOF public.GetFaceEdges_ReturnType AS
+CREATE OR REPLACE FUNCTION topology.ST_GetFaceEdges(toponame varchar, face_id integer)
+  RETURNS SETOF topology.GetFaceEdges_ReturnType AS
 	'MODULE_PATHNAME', 'ST_GetFaceEdges'
   LANGUAGE 'c' STABLE;
 --} ST_GetFaceEdges
@@ -57,7 +57,7 @@ CREATE OR REPLACE FUNCTION public.ST_GetFaceEdges(toponame varchar, face_id inte
 --   of the two edges
 -- * Update references in the Relation table.
 --
-CREATE OR REPLACE FUNCTION public.ST_NewEdgeHeal(toponame varchar, e1id integer, e2id integer)
+CREATE OR REPLACE FUNCTION topology.ST_NewEdgeHeal(toponame varchar, e1id integer, e2id integer)
   RETURNS int AS
   'MODULE_PATHNAME','ST_NewEdgeHeal'
   LANGUAGE 'c' VOLATILE;
@@ -77,7 +77,7 @@ CREATE OR REPLACE FUNCTION public.ST_NewEdgeHeal(toponame varchar, e1id integer,
 --   of the two edges
 -- * Update references in the Relation table.
 -- {
-CREATE OR REPLACE FUNCTION public.ST_ModEdgeHeal(toponame varchar, e1id integer, e2id integer)
+CREATE OR REPLACE FUNCTION topology.ST_ModEdgeHeal(toponame varchar, e1id integer, e2id integer)
   RETURNS int AS
   'MODULE_PATHNAME','ST_ModEdgeHeal'
   LANGUAGE 'c' VOLATILE;
@@ -99,7 +99,7 @@ CREATE OR REPLACE FUNCTION public.ST_ModEdgeHeal(toponame varchar, e1id integer,
 -- * Update references in the Relation table
 --
 -- }{
-CREATE OR REPLACE FUNCTION public.ST_RemEdgeNewFace(toponame varchar, e1id integer)
+CREATE OR REPLACE FUNCTION topology.ST_RemEdgeNewFace(toponame varchar, e1id integer)
   RETURNS int AS
 	'MODULE_PATHNAME','ST_RemEdgeNewFace'
   LANGUAGE 'c' VOLATILE;
@@ -122,7 +122,7 @@ CREATE OR REPLACE FUNCTION public.ST_RemEdgeNewFace(toponame varchar, e1id integ
 -- * Return id of the face taking up the removed edge space
 --
 -- }{
-CREATE OR REPLACE FUNCTION public.ST_RemEdgeModFace(toponame varchar, e1id integer)
+CREATE OR REPLACE FUNCTION topology.ST_RemEdgeModFace(toponame varchar, e1id integer)
   RETURNS int AS
 	'MODULE_PATHNAME','ST_RemEdgeModFace'
   LANGUAGE 'c' VOLATILE;
@@ -134,7 +134,7 @@ CREATE OR REPLACE FUNCTION public.ST_RemEdgeModFace(toponame varchar, e1id integ
 --
 --  ST_GetFaceGeometry(atopology, aface)
 --
-CREATE OR REPLACE FUNCTION public.ST_GetFaceGeometry(toponame varchar, aface integer)
+CREATE OR REPLACE FUNCTION topology.ST_GetFaceGeometry(toponame varchar, aface integer)
   RETURNS GEOMETRY AS
 	'MODULE_PATHNAME', 'ST_GetFaceGeometry'
   LANGUAGE 'c' STABLE;
@@ -146,7 +146,7 @@ CREATE OR REPLACE FUNCTION public.ST_GetFaceGeometry(toponame varchar, aface int
 --
 --  ST_AddIsoNode(atopology, aface, apoint)
 --
-CREATE OR REPLACE FUNCTION public.ST_AddIsoNode(atopology varchar, aface integer, apoint geometry)
+CREATE OR REPLACE FUNCTION topology.ST_AddIsoNode(atopology varchar, aface integer, apoint geometry)
   RETURNS INTEGER AS
 	'MODULE_PATHNAME','ST_AddIsoNode'
   LANGUAGE 'c' VOLATILE;
@@ -158,7 +158,7 @@ CREATE OR REPLACE FUNCTION public.ST_AddIsoNode(atopology varchar, aface integer
 --
 --  ST_MoveIsoNode(atopology, anode, apoint)
 --
-CREATE OR REPLACE FUNCTION public.ST_MoveIsoNode(atopology character varying, anode integer, apoint geometry)
+CREATE OR REPLACE FUNCTION topology.ST_MoveIsoNode(atopology character varying, anode integer, apoint geometry)
   RETURNS text AS
   'MODULE_PATHNAME','ST_MoveIsoNode'
   LANGUAGE 'c' VOLATILE;
@@ -170,7 +170,7 @@ CREATE OR REPLACE FUNCTION public.ST_MoveIsoNode(atopology character varying, an
 --
 --  ST_RemoveIsoNode(atopology, anode)
 --
-CREATE OR REPLACE FUNCTION public.ST_RemoveIsoNode(atopology varchar, anode integer)
+CREATE OR REPLACE FUNCTION topology.ST_RemoveIsoNode(atopology varchar, anode integer)
   RETURNS TEXT AS
 	'MODULE_PATHNAME','ST_RemoveIsoNode'
   LANGUAGE 'c' VOLATILE;
@@ -181,7 +181,7 @@ CREATE OR REPLACE FUNCTION public.ST_RemoveIsoNode(atopology varchar, anode inte
 -- ST_RemoveIsoNode was renamed to ST_RemIsoNode in the final ISO
 -- document
 --
-CREATE OR REPLACE FUNCTION public.ST_RemIsoNode(varchar, integer)
+CREATE OR REPLACE FUNCTION topology.ST_RemIsoNode(varchar, integer)
   RETURNS TEXT AS
 	'MODULE_PATHNAME','ST_RemoveIsoNode'
   LANGUAGE 'c' VOLATILE;
@@ -193,7 +193,7 @@ CREATE OR REPLACE FUNCTION public.ST_RemIsoNode(varchar, integer)
 --
 --  ST_RemoveIsoEdge(atopology, anedge)
 --
-CREATE OR REPLACE FUNCTION public.ST_RemoveIsoEdge(atopology varchar, anedge integer)
+CREATE OR REPLACE FUNCTION topology.ST_RemoveIsoEdge(atopology varchar, anedge integer)
   RETURNS TEXT AS
 	'MODULE_PATHNAME','ST_RemIsoEdge'
 	LANGUAGE 'c' VOLATILE;
@@ -208,7 +208,7 @@ CREATE OR REPLACE FUNCTION public.ST_RemoveIsoEdge(atopology varchar, anedge int
 -- Not in the specs:
 -- * Update references in the Relation table.
 --
-CREATE OR REPLACE FUNCTION public.ST_NewEdgesSplit(atopology varchar, anedge integer, apoint geometry)
+CREATE OR REPLACE FUNCTION topology.ST_NewEdgesSplit(atopology varchar, anedge integer, apoint geometry)
   RETURNS INTEGER AS
   'MODULE_PATHNAME','ST_NewEdgesSplit'
   LANGUAGE 'c' VOLATILE;
@@ -223,7 +223,7 @@ CREATE OR REPLACE FUNCTION public.ST_NewEdgesSplit(atopology varchar, anedge int
 -- Not in the specs:
 -- * Update references in the Relation table.
 --
-CREATE OR REPLACE FUNCTION public.ST_ModEdgeSplit(atopology varchar, anedge integer, apoint geometry)
+CREATE OR REPLACE FUNCTION topology.ST_ModEdgeSplit(atopology varchar, anedge integer, apoint geometry)
   RETURNS INTEGER AS
 	'MODULE_PATHNAME','ST_ModEdgeSplit'
   LANGUAGE 'c' VOLATILE;
@@ -243,7 +243,7 @@ CREATE OR REPLACE FUNCTION public.ST_ModEdgeSplit(atopology varchar, anedge inte
 --
 -- }{
 --
-CREATE OR REPLACE FUNCTION public.ST_AddIsoEdge(atopology varchar, anode integer, anothernode integer, acurve geometry)
+CREATE OR REPLACE FUNCTION topology.ST_AddIsoEdge(atopology varchar, anode integer, anothernode integer, acurve geometry)
   RETURNS INTEGER AS
 	'MODULE_PATHNAME','ST_AddIsoEdge'
   LANGUAGE 'c' VOLATILE;
@@ -259,7 +259,7 @@ CREATE OR REPLACE FUNCTION public.ST_AddIsoEdge(atopology varchar, anode integer
 --
 -- @todo DROP, NOT NEEDED ANYMORE (might need to go in some _drop, I guess)
 -- {
-CREATE OR REPLACE FUNCTION public._ST_AdjacentEdges(atopology varchar, anode integer, anedge integer)
+CREATE OR REPLACE FUNCTION topology._ST_AdjacentEdges(atopology varchar, anode integer, anedge integer)
 RETURNS integer[] AS
 $$
 DECLARE
@@ -267,7 +267,7 @@ DECLARE
 BEGIN
   WITH edgestar AS (
     SELECT *, count(*) over () AS cnt
-    FROM public.GetNodeEdges(atopology, anode)
+    FROM topology.GetNodeEdges(atopology, anode)
   )
   SELECT ARRAY[ (
       SELECT p.edge AS prev FROM edgestar p
@@ -297,7 +297,7 @@ LANGUAGE 'plpgsql' STABLE;
 -- * Raise an exception if movement is not topologically isomorphic
 --
 -- }{
-CREATE OR REPLACE FUNCTION public.ST_ChangeEdgeGeom(atopology varchar, anedge integer, acurve geometry)
+CREATE OR REPLACE FUNCTION topology.ST_ChangeEdgeGeom(atopology varchar, anedge integer, acurve geometry)
   RETURNS TEXT AS
 	'MODULE_PATHNAME','ST_ChangeEdgeGeom'
   LANGUAGE 'c' VOLATILE;
@@ -314,7 +314,7 @@ CREATE OR REPLACE FUNCTION public.ST_ChangeEdgeGeom(atopology varchar, anedge in
 --   as they stop being isolated nodes
 -- * Update references in the Relation table.
 --
-CREATE OR REPLACE FUNCTION public.ST_AddEdgeNewFaces(atopology varchar, anode integer, anothernode integer, acurve geometry)
+CREATE OR REPLACE FUNCTION topology.ST_AddEdgeNewFaces(atopology varchar, anode integer, anothernode integer, acurve geometry)
   RETURNS INTEGER AS
 	'MODULE_PATHNAME','ST_AddEdgeNewFaces'
   LANGUAGE 'c' VOLATILE;
@@ -331,7 +331,7 @@ CREATE OR REPLACE FUNCTION public.ST_AddEdgeNewFaces(atopology varchar, anode in
 --   as they stop being isolated nodes
 -- * Update references in the Relation table.
 --
-CREATE OR REPLACE FUNCTION public.ST_AddEdgeModFace(atopology varchar, anode integer, anothernode integer, acurve geometry)
+CREATE OR REPLACE FUNCTION topology.ST_AddEdgeModFace(atopology varchar, anode integer, anothernode integer, acurve geometry)
   RETURNS INTEGER AS
 	'MODULE_PATHNAME','ST_AddEdgeModFace'
   LANGUAGE 'c' VOLATILE;
@@ -343,7 +343,7 @@ CREATE OR REPLACE FUNCTION public.ST_AddEdgeModFace(atopology varchar, anode int
 --
 --  ST_InitTopoGeo(atopology)
 --
-CREATE OR REPLACE FUNCTION public.ST_InitTopoGeo(atopology varchar)
+CREATE OR REPLACE FUNCTION topology.ST_InitTopoGeo(atopology varchar)
 RETURNS text
 AS
 $$
@@ -360,7 +360,7 @@ BEGIN
     RAISE EXCEPTION 'SQL/MM Spatial exception - schema already exists';
   END LOOP;
 
-  FOR rec IN EXECUTE 'SELECT public.CreateTopology('
+  FOR rec IN EXECUTE 'SELECT topology.CreateTopology('
     ||quote_literal(atopology)|| ') as id'
   LOOP
     topology_id := rec.id;
@@ -379,7 +379,7 @@ LANGUAGE 'plpgsql' VOLATILE;
 --
 --  ST_CreateTopoGeo(atopology, acollection)
 --}{
-CREATE OR REPLACE FUNCTION public.ST_CreateTopoGeo(atopology varchar, acollection geometry)
+CREATE OR REPLACE FUNCTION topology.ST_CreateTopoGeo(atopology varchar, acollection geometry)
 RETURNS text
 AS
 $$
@@ -401,7 +401,7 @@ BEGIN
 
   -- Get topology information
   BEGIN
-    SELECT * FROM public.topology
+    SELECT * FROM topology.topology
       INTO STRICT topoinfo WHERE name = atopology;
   EXCEPTION
     WHEN NO_DATA_FOUND THEN
@@ -409,9 +409,9 @@ BEGIN
   END;
 
   -- Check SRID compatibility
-  IF ST_SRID(acollection) != topoinfo.SRID THEN
+  IF public.ST_SRID(acollection) != topoinfo.SRID THEN
     RAISE EXCEPTION 'Geometry SRID (%) does not match topology SRID (%)',
-      ST_SRID(acollection), topoinfo.SRID;
+      public.ST_SRID(acollection), topoinfo.SRID;
   END IF;
 
   -- Verify pre-conditions (valid, empty topology schema exists)
@@ -456,17 +456,17 @@ BEGIN
   --
   -- Node input linework with itself
   --
-  WITH components AS ( SELECT geom FROM ST_Dump(acollection) )
-  SELECT ST_UnaryUnion(ST_Collect(geom)) FROM (
+  WITH components AS ( SELECT geom FROM public.ST_Dump(acollection) )
+  SELECT public.ST_UnaryUnion(public.ST_Collect(geom)) FROM (
     SELECT geom FROM components
-      WHERE ST_Dimension(geom) = 1
+      WHERE public.ST_Dimension(geom) = 1
     UNION ALL
-    SELECT ST_Boundary(geom) FROM components
-      WHERE ST_Dimension(geom) = 2
+    SELECT public.ST_Boundary(geom) FROM components
+      WHERE public.ST_Dimension(geom) = 2
   ) as linework INTO STRICT nodededges;
 
 #ifdef POSTGIS_TOPOLOGY_DEBUG
-  RAISE DEBUG 'Computed % noded edges', ST_NumGeometries(nodededges);
+  RAISE DEBUG 'Computed % noded edges', public.ST_NumGeometries(nodededges);
 #endif
 
   --
@@ -474,36 +474,36 @@ BEGIN
   -- NOTE: this is more of a workaround for GEOS splitting overlapping
   --       lines to each of the segments.
   --
-  SELECT ST_LineMerge(nodededges) INTO STRICT nodededges;
+  SELECT public.ST_LineMerge(nodededges) INTO STRICT nodededges;
 
 #ifdef POSTGIS_TOPOLOGY_DEBUG
-  RAISE DEBUG 'Merged edges: %', ST_NumGeometries(nodededges);
+  RAISE DEBUG 'Merged edges: %', public.ST_NumGeometries(nodededges);
 #endif
 
   --
   -- Collect input points and input lines endpoints
   --
-  WITH components AS ( SELECT geom FROM ST_Dump(acollection) )
-  SELECT ST_Union(geom) FROM (
+  WITH components AS ( SELECT geom FROM public.ST_Dump(acollection) )
+  SELECT public.ST_Union(geom) FROM (
     SELECT geom FROM components
-      WHERE ST_Dimension(geom) = 0
+      WHERE public.ST_Dimension(geom) = 0
     UNION ALL
-    SELECT ST_Boundary(geom) FROM components
-      WHERE ST_Dimension(geom) = 1
+    SELECT public.ST_Boundary(geom) FROM components
+      WHERE public.ST_Dimension(geom) = 1
   ) as nodes INTO STRICT points;
 
 #ifdef POSTGIS_TOPOLOGY_DEBUG
-  RAISE DEBUG 'Collected % input points', ST_NumGeometries(points);
+  RAISE DEBUG 'Collected % input points', public.ST_NumGeometries(points);
 #endif
 
   --
   -- Further split edges by points, if needed
   --
   IF points IS NOT NULL THEN
-    nodededges := ST_Split(nodededges, points);
+    nodededges := public.ST_Split(nodededges, points);
 #ifdef POSTGIS_TOPOLOGY_DEBUG
     RAISE DEBUG 'Noded edges became % after point-split',
-      ST_NumGeometries(nodededges);
+      public.ST_NumGeometries(nodededges);
 #endif
   END IF; -- points is not null
 
@@ -511,21 +511,21 @@ BEGIN
   -- Collect all nodes (from points and noded linework endpoints)
   --
 
-  WITH edges AS ( SELECT geom FROM ST_Dump(nodededges) )
-  SELECT ST_Union( -- TODO: ST_UnaryUnion ?
-          COALESCE(ST_UnaryUnion(ST_Collect(geom)),
-            ST_SetSRID('POINT EMPTY'::geometry, topoinfo.SRID)),
+  WITH edges AS ( SELECT geom FROM public.ST_Dump(nodededges) )
+  SELECT public.ST_Union( -- TODO: ST_UnaryUnion ?
+          COALESCE(public.ST_UnaryUnion(public.ST_Collect(geom)),
+            public.ST_SetSRID('POINT EMPTY'::public.geometry, topoinfo.SRID)),
           COALESCE(points,
-            ST_SetSRID('POINT EMPTY'::geometry, topoinfo.SRID))
+            public.ST_SetSRID('POINT EMPTY'::public.geometry, topoinfo.SRID))
          )
   FROM (
-    SELECT ST_StartPoint(geom) as geom FROM edges
+    SELECT public.ST_StartPoint(geom) as geom FROM edges
       UNION ALL
-    SELECT ST_EndPoint(geom) FROM edges
+    SELECT public.ST_EndPoint(geom) FROM edges
   ) as endpoints INTO points;
 
 #ifdef POSTGIS_TOPOLOGY_DEBUG
-  RAISE DEBUG 'Total nodes count: %', ST_NumGeometries(points);
+  RAISE DEBUG 'Total nodes count: %', public.ST_NumGeometries(points);
 #endif
 
   --
@@ -533,18 +533,18 @@ BEGIN
   -- later calls to AddEdgeModFace will tweak their being
   -- isolated or not...
   --
-  FOR rec IN SELECT geom FROM ST_Dump(points)
+  FOR rec IN SELECT geom FROM public.ST_Dump(points)
   LOOP
-    PERFORM public.ST_AddIsoNode(atopology, 0, rec.geom);
+    PERFORM topology.ST_AddIsoNode(atopology, 0, rec.geom);
   END LOOP;
 
-  FOR rec IN SELECT geom FROM ST_Dump(nodededges)
+  FOR rec IN SELECT geom FROM public.ST_Dump(nodededges)
   LOOP
-    SELECT public.GetNodeByPoint(atopology, st_startpoint(rec.geom), 0)
+    SELECT topology.GetNodeByPoint(atopology, public.st_startpoint(rec.geom), 0)
       INTO STRICT snode_id;
-    SELECT public.GetNodeByPoint(atopology, st_endpoint(rec.geom), 0)
+    SELECT topology.GetNodeByPoint(atopology, public.st_endpoint(rec.geom), 0)
       INTO STRICT enode_id;
-    PERFORM public.ST_AddEdgeModFace(atopology, snode_id, enode_id, rec.geom);
+    PERFORM topology.ST_AddEdgeModFace(atopology, snode_id, enode_id, rec.geom);
   END LOOP;
 
   RETURN 'Topology ' || atopology || ' populated';

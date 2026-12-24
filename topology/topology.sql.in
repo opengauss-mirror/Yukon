@@ -43,13 +43,13 @@
 -- FUNCTION CreateTopology(name, [srid], [precision])
 --  Initialize a new topology (creating schema with
 --  edge,face,node,relation) and add a record into
---  the public.topology table.
+--  the topology.topology table.
 --  TODO: add triggers (or rules, or whatever) enforcing
 --        precision to the edge and node tables.
 --
 -- FUNCTION DropTopology(name)
 --    Delete a topology removing reference from the
---    public.topology table
+--    topology.topology table
 --
 -- FUNCTION GetTopologyId(name)
 -- FUNCTION GetTopologySRID(name)
@@ -197,6 +197,21 @@ COMMENT ON SCHEMA topology IS 'PostGIS Topology schema';
 -- upgrading in the best case.
 BEGIN;
 
+-- Guard installation layout: postgis_topology requires PostGIS core types
+-- and functions in schema "public" (relocatable = false).
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_type t
+    JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+    WHERE n.nspname = 'public' AND t.typname = 'geometry'
+  ) THEN
+    RAISE EXCEPTION 'postgis_topology requires the postgis extension to be installed in schema "public"';
+  END IF;
+END
+$$;
+
 --={ ----------------------------------------------------------------
 --  POSTGIS-SPECIFIC block
 --
@@ -208,7 +223,7 @@ BEGIN;
 -- Topology table.
 -- Stores id,name,precision and SRID of topologies.
 --
-CREATE TABLE public.topology (
+CREATE TABLE topology.topology (
   id SERIAL NOT NULL PRIMARY KEY,
   name VARCHAR NOT NULL UNIQUE,
   SRID INTEGER NOT NULL,
@@ -220,7 +235,7 @@ CREATE TABLE public.topology (
 --
 -- Layer integrity trigger
 --
-CREATE OR REPLACE FUNCTION public.LayerTrigger()
+CREATE OR REPLACE FUNCTION topology.LayerTrigger()
   RETURNS trigger
 AS
 $$
@@ -236,7 +251,7 @@ BEGIN
   IF TG_OP = 'INSERT' THEN
     RAISE EXCEPTION 'LayerTrigger not meant to be called on INSERT';
   ELSIF TG_OP = 'UPDATE' THEN
-    RAISE EXCEPTION 'The public.layer table cannot be updated';
+    RAISE EXCEPTION 'The topology.layer table cannot be updated';
   END IF;
 
   -- Check for existance of any feature column referencing
@@ -264,8 +279,12 @@ BEGIN
   END LOOP;
 
   -- Get topology name
-  SELECT name FROM public.topology INTO toponame
-    WHERE id = OLD.topology_id;
+  BEGIN
+    SELECT name FROM topology.topology INTO toponame
+      WHERE id = OLD.topology_id;
+  EXCEPTION WHEN NO_DATA_FOUND THEN
+    toponame := NULL;
+  END;
 
   IF toponame IS NULL THEN
     RAISE NOTICE 'Could not find name of topology with id %',
@@ -300,13 +319,13 @@ LANGUAGE 'plpgsql' VOLATILE STRICT;
 -- Layer table.
 -- Stores topology layer informations
 --
-CREATE TABLE public.layer (
+CREATE TABLE topology.layer (
   topology_id INTEGER NOT NULL
-    REFERENCES public.topology(id),
+    REFERENCES topology.topology(id),
   layer_id integer NOT NULL,
   schema_name VARCHAR NOT NULL,
   table_name VARCHAR NOT NULL,
-  feature_column VARCHAR NOT NULL,
+  feature_column VARCHAR,
   feature_type integer NOT NULL,
   level INTEGER NOT NULL DEFAULT 0,
   child_id INTEGER DEFAULT NULL,
@@ -315,18 +334,18 @@ CREATE TABLE public.layer (
 );
 
 CREATE TRIGGER layer_integrity_checks BEFORE UPDATE OR DELETE
-ON public.layer FOR EACH ROW EXECUTE PROCEDURE public.LayerTrigger();
+ON topology.layer FOR EACH ROW EXECUTE PROCEDURE topology.LayerTrigger();
 
 --} Layer table.
 
 --
 -- TopoGeometry type
 --
-CREATE TYPE public.TopoGeometry AS (
+CREATE TYPE topology.TopoGeometry AS (
   topology_id integer,
   layer_id integer,
   id integer,
-  type_ integer -- 1: [multi]point, 2: [multi]line,
+  type integer -- 1: [multi]point, 2: [multi]line,
                -- 3: [multi]polygon, 4: collection
 );
 
@@ -346,19 +365,19 @@ CREATE TYPE public.TopoGeometry AS (
 -- element_type will be the child layer identifier and
 -- element_id will be composing TopoGeometry identifier
 --
-CREATE DOMAIN public.TopoElement AS integer[]
+CREATE DOMAIN topology.TopoElement AS integer[]
   CONSTRAINT DIMENSIONS CHECK (
     array_upper(VALUE, 2) IS NULL
     AND array_upper(VALUE, 1) = 2
   );
-ALTER DOMAIN public.TopoElement ADD
+ALTER DOMAIN topology.TopoElement ADD
         CONSTRAINT lower_dimension CHECK (
     array_lower(VALUE, 1) = 1
   );
-ALTER DOMAIN public.TopoElement DROP CONSTRAINT
+ALTER DOMAIN topology.TopoElement DROP CONSTRAINT
   IF EXISTS
   type_range;
-ALTER DOMAIN public.TopoElement ADD
+ALTER DOMAIN topology.TopoElement ADD
         CONSTRAINT type_range CHECK (
     VALUE[2] > 0
   );
@@ -367,19 +386,19 @@ ALTER DOMAIN public.TopoElement ADD
 -- TopoElementArray domain
 --
 -- Changed: 3.1.0 - get rid of IS NOT NULL check
-CREATE DOMAIN public.TopoElementArray AS integer[][]
+CREATE DOMAIN topology.TopoElementArray AS integer[][]
   CONSTRAINT DIMENSIONS CHECK (
     array_upper(VALUE, 2) = 2
     AND array_upper(VALUE, 3) IS NULL
   );
 
 -- Changed: 3.1.0
-ALTER DOMAIN public.TopoElementArray DROP CONSTRAINT
+ALTER DOMAIN topology.TopoElementArray DROP CONSTRAINT
   IF EXISTS
   DIMENSIONS;
 
 -- Changed: 3.1.0 - get rid of IS NOT NULL check
-ALTER DOMAIN public.TopoElementArray ADD
+ALTER DOMAIN topology.TopoElementArray ADD
         CONSTRAINT type_range CHECK (
     array_upper(VALUE, 2) = 2
     AND array_upper(VALUE, 3) IS NULL
@@ -389,7 +408,7 @@ ALTER DOMAIN public.TopoElementArray ADD
 --
 -- Relation integrity trigger
 --
-CREATE OR REPLACE FUNCTION public.RelationTrigger()
+CREATE OR REPLACE FUNCTION topology.RelationTrigger()
   RETURNS trigger
 AS
 $$
@@ -416,7 +435,7 @@ BEGIN
 
   -- Get layer info (and verify it exists)
   ok = false;
-  FOR plyr IN EXECUTE 'SELECT * FROM public.layer '
+  FOR plyr IN EXECUTE 'SELECT * FROM topology.layer '
        'WHERE '
        ' topology_id = ' || topoid
     || ' AND'
@@ -543,7 +562,7 @@ LANGUAGE 'plpgsql' VOLATILE STRICT;
 --  Returns created layer id.
 --
 --
-CREATE OR REPLACE FUNCTION public.AddTopoGeometryColumn(toponame varchar, schema varchar, tbl varchar, col varchar, ltype varchar, child integer)
+CREATE OR REPLACE FUNCTION topology.AddTopoGeometryColumn(toponame varchar, schema varchar, tbl varchar, col varchar, ltype varchar, child integer)
   RETURNS integer
 AS
 $$
@@ -557,10 +576,14 @@ DECLARE
 BEGIN
 
   -- Get topology id
-  SELECT id INTO topoid
-    FROM public.topology WHERE name = toponame;
+  BEGIN
+    SELECT id INTO topoid
+      FROM topology.topology WHERE name = toponame;
+  EXCEPTION WHEN NO_DATA_FOUND THEN
+    topoid := NULL;
+  END;
 
-  IF NOT FOUND THEN
+  IF topoid IS NULL THEN
     RAISE EXCEPTION 'Topology % does not exist', quote_literal(toponame);
   END IF;
 
@@ -582,16 +605,20 @@ BEGIN
   EXECUTE 'ALTER TABLE ' || quote_ident(schema)
     || '.' || quote_ident(tbl)
     || ' ADD COLUMN ' || quote_ident(col)
-    || ' public.TopoGeometry;';
+    || ' topology.TopoGeometry;';
 
   --
   -- See if child id exists and extract its level
   --
   IF child IS NOT NULL THEN
-    SELECT level + 1 FROM public.layer
-      WHERE layer_id = child
-        AND topology_id = topoid
-      INTO newlevel;
+    BEGIN
+      SELECT level + 1 FROM topology.layer
+        WHERE layer_id = child
+          AND topology_id = topoid
+        INTO newlevel;
+    EXCEPTION WHEN NO_DATA_FOUND THEN
+      newlevel := NULL;
+    END;
     IF newlevel IS NULL THEN
       RAISE EXCEPTION 'Child layer % does not exist in topology "%"', child, toponame;
     END IF;
@@ -606,7 +633,7 @@ BEGIN
     ) || ')' INTO STRICT newlayer_id;
 
   EXECUTE 'INSERT INTO '
-       'public.layer(topology_id, '
+       'topology.layer(topology_id, '
        'layer_id, level, child_id, schema_name, '
        'table_name, feature_column, feature_type) '
        'VALUES ('
@@ -634,7 +661,7 @@ BEGIN
     || ' AND '
        'layer_id(' || quote_ident(col) || ') = ' || newlayer_id
     || ' AND '
-       'type_(' || quote_ident(col) || ') = ' || intltype
+       'type(' || quote_ident(col) || ') = ' || intltype
     || ');';
 
   --
@@ -695,11 +722,11 @@ $$
 LANGUAGE 'plpgsql' VOLATILE;
 --}{ AddTopoGeometryColumn
 
-CREATE OR REPLACE FUNCTION public.AddTopoGeometryColumn(varchar, varchar, varchar, varchar, varchar)
+CREATE OR REPLACE FUNCTION topology.AddTopoGeometryColumn(varchar, varchar, varchar, varchar, varchar)
   RETURNS integer
 AS
 $$
-  SELECT public.AddTopoGeometryColumn($1, $2, $3, $4, $5, NULL);
+  SELECT topology.AddTopoGeometryColumn($1, $2, $3, $4, $5, NULL);
 $$
 LANGUAGE 'sql' VOLATILE;
 
@@ -713,7 +740,7 @@ LANGUAGE 'sql' VOLATILE;
 --  cleanup the relation table.
 --
 --
-CREATE OR REPLACE FUNCTION public.DropTopoGeometryColumn(schema varchar, tbl varchar, col varchar)
+CREATE OR REPLACE FUNCTION topology.DropTopoGeometryColumn(schema varchar, tbl varchar, col varchar)
   RETURNS text
 AS
 $$
@@ -727,11 +754,11 @@ BEGIN
   -- Get layer and topology info
   ok = false;
   FOR rec IN EXECUTE 'SELECT t.name as toponame, l.* FROM '
-       'public.topology t, public.layer l '
+       'topology.topology t, topology.layer l '
        ' WHERE l.topology_id = t.id'
        ' AND l.schema_name = ' || quote_literal(schema)
     || ' AND l.table_name = ' || quote_literal(tbl)
-    || ' AND l.feature_column = ' || quote_literal(col)
+    || ' AND l.feature_column IS NOT DISTINCT FROM ' || quote_nullable(col)
   LOOP
     ok = true;
     lyrinfo = rec;
@@ -782,13 +809,13 @@ BEGIN
   END IF;
 
   -- Delete the layer record
-  EXECUTE 'DELETE FROM public.layer '
+  EXECUTE 'DELETE FROM topology.layer '
        ' WHERE topology_id = ' || lyrinfo.topology_id
     || ' AND layer_id = ' || lyrinfo.layer_id;
 
 
   result = 'Layer ' || lyrinfo.layer_id || ' ('
-    || schema || '.' || tbl || '.' || col
+    || schema || '.' || tbl || '.' || COALESCE(col, '')
     || ') dropped';
 
   RETURN result;
@@ -802,19 +829,19 @@ LANGUAGE 'plpgsql' VOLATILE;
 --
 -- populate_topology_layer
 --
--- Register missing layers into public.topology, looking at
+-- Register missing layers into topology.topology, looking at
 -- their constraints.
 --
 -- The function doesn't attempt to determine if a layer is
 -- hierarchical or primitive, but always assumes primitive.
 --
 -- }{
-DROP FUNCTION IF EXISTS public.populate_topology_layer();
-CREATE OR REPLACE FUNCTION public.populate_topology_layer()
+DROP FUNCTION IF EXISTS topology.populate_topology_layer();
+CREATE OR REPLACE FUNCTION topology.populate_topology_layer()
 	RETURNS TABLE(schema_name text, table_name text, feature_column text)
 AS
 $$
-  INSERT INTO public.layer
+  INSERT INTO topology.layer
   WITH checks AS (
   SELECT
     n.nspname sch, r.relname tab,
@@ -833,7 +860,7 @@ $$
           sch, tab, col, inf[3]::int as feature_type --, src
     FROM checks c
     WHERE NOT EXISTS (
-      SELECT * FROM public.layer l
+      SELECT * FROM topology.layer l
       WHERE l.schema_name = c.sch
         AND l.table_name = c.tab
         AND l.feature_column = c.col
@@ -869,10 +896,10 @@ LANGUAGE 'sql' VOLATILE;
 --
 -- @param tg_objs Array of components
 --
--- Return a public.TopoGeometry object.
+-- Return a topology.TopoGeometry object.
 --
-CREATE OR REPLACE FUNCTION public.CreateTopoGeom(toponame varchar, tg_type integer, layer_id integer, tg_objs public.TopoElementArray)
-  RETURNS public.TopoGeometry
+CREATE OR REPLACE FUNCTION topology.CreateTopoGeom(toponame varchar, tg_type integer, layer_id integer, tg_objs topology.TopoElementArray)
+  RETURNS topology.TopoGeometry
 AS
 $$
 DECLARE
@@ -882,7 +909,7 @@ DECLARE
   innerdims varchar;
   obj_type integer;
   obj_id integer;
-  ret public.TopoGeometry;
+  ret topology.TopoGeometry;
   rec RECORD;
   layertype integer;
   layerlevel integer;
@@ -894,10 +921,14 @@ BEGIN
   END IF;
 
   -- Get topology id into return TopoGeometry
-  SELECT id INTO ret.topology_id
-    FROM public.topology WHERE name = toponame;
+  BEGIN
+    SELECT id INTO ret.topology_id
+      FROM topology.topology WHERE name = toponame;
+  EXCEPTION WHEN NO_DATA_FOUND THEN
+    ret.topology_id := NULL;
+  END;
 
-  IF NOT FOUND THEN
+  IF ret.topology_id IS NULL THEN
     RAISE EXCEPTION 'Topology % does not exist', quote_literal(toponame);
   END IF;
 
@@ -905,7 +936,7 @@ BEGIN
   -- Get layer info
   --
   layertype := NULL;
-  FOR rec IN EXECUTE 'SELECT * FROM public.layer'
+  FOR rec IN EXECUTE 'SELECT * FROM topology.layer'
        ' WHERE topology_id = ' || ret.topology_id
     || ' AND layer_id = ' || layer_id
   LOOP
@@ -927,7 +958,7 @@ BEGIN
 
   -- Set layer id and type in return object
   ret.layer_id = layer_id;
-  ret.type_ = tg_type;
+  ret.type = tg_type;
 
   --
   -- Get new TopoGeo id from sequence
@@ -992,11 +1023,11 @@ LANGUAGE 'plpgsql' VOLATILE STRICT;
 
 --{
 -- CreateTopoGeom(topology_name, topogeom_type, layer_id) - creates the empty topogeom
-CREATE OR REPLACE FUNCTION public.CreateTopoGeom(toponame varchar, tg_type integer, layer_id integer)
-  RETURNS public.TopoGeometry
+CREATE OR REPLACE FUNCTION topology.CreateTopoGeom(toponame varchar, tg_type integer, layer_id integer)
+  RETURNS topology.TopoGeometry
 AS
 $$
-  SELECT public.CreateTopoGeom($1,$2,$3,'{{0,0}}');
+  SELECT topology.CreateTopoGeom($1,$2,$3,'{{0,0}}');
 $$ LANGUAGE 'sql' VOLATILE STRICT;
 --} CreateTopoGeom(toponame, topogeom_type, layer_id)
 
@@ -1005,15 +1036,19 @@ $$ LANGUAGE 'sql' VOLATILE STRICT;
 --
 -- TODO: rewrite in SQL ?
 --
-CREATE OR REPLACE FUNCTION public.GetTopologyName(topoid integer)
+CREATE OR REPLACE FUNCTION topology.GetTopologyName(topoid integer)
   RETURNS varchar
 AS
 $$
 DECLARE
   ret varchar;
 BEGIN
-        SELECT name FROM public.topology into ret
-                WHERE id = topoid;
+        BEGIN
+          SELECT name FROM topology.topology into ret
+                  WHERE id = topoid;
+        EXCEPTION WHEN NO_DATA_FOUND THEN
+          ret := NULL;
+        END;
   RETURN ret;
 END
 $$
@@ -1025,17 +1060,21 @@ LANGUAGE 'plpgsql' STABLE STRICT;
 --
 -- TODO: rewrite in SQL ?
 --
-CREATE OR REPLACE FUNCTION public.GetTopologyId(toponame varchar)
+CREATE OR REPLACE FUNCTION topology.GetTopologyId(toponame varchar)
   RETURNS integer
 AS
 $$
 DECLARE
   ret integer;
 BEGIN
-  SELECT id INTO ret
-    FROM public.topology WHERE name = toponame;
+  BEGIN
+    SELECT id INTO ret
+      FROM topology.topology WHERE name = toponame;
+  EXCEPTION WHEN NO_DATA_FOUND THEN
+    ret := NULL;
+  END;
 
-  IF NOT FOUND THEN
+  IF ret IS NULL THEN
     RAISE EXCEPTION 'Topology % does not exist', quote_literal(toponame);
   END IF;
 
@@ -1048,10 +1087,10 @@ LANGUAGE 'plpgsql' STABLE STRICT;
 --{
 -- GetTopologySRID(toponame)
 --
-CREATE OR REPLACE FUNCTION public.GetTopologySRID(toponame varchar)
+CREATE OR REPLACE FUNCTION topology.GetTopologySRID(toponame varchar)
   RETURNS integer
 AS $$
-  SELECT SRID FROM public.topology WHERE name = $1;
+  SELECT SRID FROM topology.topology WHERE name = $1;
 $$ LANGUAGE 'sql' STABLE STRICT;
 --} GetTopologySRID(toponame)
 
@@ -1061,8 +1100,8 @@ $$ LANGUAGE 'sql' STABLE STRICT;
 --
 -- Returns a set of element_id,element_type
 --
-CREATE OR REPLACE FUNCTION public.GetTopoGeomElementArray(toponame varchar, layer_id integer, tgid integer)
-  RETURNS public.TopoElementArray
+CREATE OR REPLACE FUNCTION topology.GetTopoGeomElementArray(toponame varchar, layer_id integer, tgid integer)
+  RETURNS topology.TopoElementArray
 AS
 $$
 DECLARE
@@ -1072,7 +1111,7 @@ DECLARE
   query text;
 BEGIN
 
-  query = 'SELECT * FROM public.GetTopoGeomElements('
+  query = 'SELECT * FROM topology.GetTopoGeomElements('
     || quote_literal(toponame) || ','
     || quote_literal(layer_id) || ','
     || quote_literal(tgid)
@@ -1103,15 +1142,15 @@ END;
 $$
 LANGUAGE 'plpgsql' STABLE STRICT;
 
-CREATE OR REPLACE FUNCTION public.GetTopoGeomElementArray(tg public.TopoGeometry)
-  RETURNS public.TopoElementArray
+CREATE OR REPLACE FUNCTION topology.GetTopoGeomElementArray(tg topology.TopoGeometry)
+  RETURNS topology.TopoElementArray
 AS
 $$
 DECLARE
   toponame varchar;
 BEGIN
-  toponame = public.GetTopologyName(tg.topology_id);
-  RETURN public.GetTopoGeomElementArray(toponame, tg.layer_id, tg.id);
+  toponame = topology.GetTopologyName(tg.topology_id);
+  RETURN topology.GetTopoGeomElementArray(toponame, tg.layer_id, tg.id);
 END;
 $$
 LANGUAGE 'plpgsql' STABLE STRICT;
@@ -1124,12 +1163,12 @@ LANGUAGE 'plpgsql' STABLE STRICT;
 --
 -- Returns a set of element_id,element_type
 --
-CREATE OR REPLACE FUNCTION public.GetTopoGeomElements(toponame varchar, layerid integer, tgid integer)
-  RETURNS SETOF public.TopoElement
+CREATE OR REPLACE FUNCTION topology.GetTopoGeomElements(toponame varchar, layerid integer, tgid integer)
+  RETURNS SETOF topology.TopoElement
 AS
 $$
 DECLARE
-  ret public.TopoElement;
+  ret topology.TopoElement;
   rec RECORD;
   rec2 RECORD;
   query text;
@@ -1140,15 +1179,19 @@ DECLARE
 BEGIN
 
   -- Get topology id
-  SELECT id INTO topoid
-    FROM public.topology WHERE name = toponame;
-  IF NOT FOUND THEN
+  BEGIN
+    SELECT id INTO topoid
+      FROM topology.topology WHERE name = toponame;
+  EXCEPTION WHEN NO_DATA_FOUND THEN
+    topoid := NULL;
+  END;
+  IF topoid IS NULL THEN
     RAISE EXCEPTION 'Topology % does not exist', quote_literal(toponame);
   END IF;
 
   -- Get layer info
   ok = false;
-  FOR rec IN EXECUTE 'SELECT * FROM public.layer '
+  FOR rec IN EXECUTE 'SELECT * FROM topology.layer '
        ' WHERE layer_id = $1 AND topology_id = $2'
        USING layerid, topoid
   LOOP
@@ -1171,7 +1214,7 @@ BEGIN
   FOR rec IN EXECUTE query
   LOOP
     IF lyr.level > 0 THEN
-      query2 = 'SELECT * from public.GetTopoGeomElements('
+      query2 = 'SELECT * from topology.GetTopoGeomElements('
         || quote_literal(toponame) || ','
         || rec.element_type
         || ','
@@ -1194,16 +1237,16 @@ END;
 $$
 LANGUAGE 'plpgsql' STABLE STRICT;
 
-CREATE OR REPLACE FUNCTION public.GetTopoGeomElements(tg public.TopoGeometry)
-  RETURNS SETOF public.TopoElement
+CREATE OR REPLACE FUNCTION topology.GetTopoGeomElements(tg topology.TopoGeometry)
+  RETURNS SETOF topology.TopoElement
 AS
 $$
 DECLARE
   toponame varchar;
   rec RECORD;
 BEGIN
-  toponame = public.GetTopologyName(tg.topology_id);
-  FOR rec IN SELECT * FROM public.GetTopoGeomElements(toponame,
+  toponame = topology.GetTopologyName(tg.topology_id);
+  FOR rec IN SELECT * FROM topology.GetTopoGeomElements(toponame,
     tg.layer_id,tg.id) as ret
   LOOP
     RETURN NEXT rec.ret;
@@ -1221,7 +1264,7 @@ LANGUAGE 'plpgsql' STABLE STRICT;
 -- Construct a Geometry from a TopoGeometry.
 --
 -- }{
-CREATE OR REPLACE FUNCTION public.Geometry(topogeom public.TopoGeometry)
+CREATE OR REPLACE FUNCTION topology.Geometry(topogeom topology.TopoGeometry)
   RETURNS Geometry
 AS $BODY$
 DECLARE
@@ -1236,18 +1279,26 @@ DECLARE
 BEGIN
 
   -- Get topology name
-  SELECT name, srid FROM public.topology
-  WHERE id = topogeom.topology_id
-  INTO toponame, toposrid;
+  BEGIN
+    SELECT name, srid FROM topology.topology
+    WHERE id = topogeom.topology_id
+    INTO toponame, toposrid;
+  EXCEPTION WHEN NO_DATA_FOUND THEN
+    toponame := NULL;
+  END;
   IF toponame IS NULL THEN
     RAISE EXCEPTION 'Invalid TopoGeometry (unexistent topology id %)', topogeom.topology_id;
   END IF;
 
   -- Get layer info
-  SELECT * FROM public.layer
-    WHERE topology_id = topogeom.topology_id
-    AND layer_id = topogeom.layer_id
-    INTO plyr;
+  BEGIN
+    SELECT * FROM topology.layer
+      WHERE topology_id = topogeom.topology_id
+      AND layer_id = topogeom.layer_id
+      INTO plyr;
+  EXCEPTION WHEN NO_DATA_FOUND THEN
+    plyr := NULL;
+  END;
   IF plyr IS NULL THEN
     RAISE EXCEPTION 'Could not find TopoGeometry layer % in topology %', topogeom.layer_id, topogeom.topology_id;
   END IF;
@@ -1260,14 +1311,18 @@ BEGIN
   IF plyr.level > 0 THEN -- {
 
     -- Get child layer info
-    SELECT * FROM public.layer WHERE layer_id = plyr.child_id
-      AND topology_id = topogeom.topology_id
-      INTO clyr;
+    BEGIN
+      SELECT * FROM topology.layer WHERE layer_id = plyr.child_id
+        AND topology_id = topogeom.topology_id
+        INTO clyr;
+    EXCEPTION WHEN NO_DATA_FOUND THEN
+      clyr := NULL;
+    END;
     IF clyr IS NULL THEN
       RAISE EXCEPTION 'Invalid layer % in topology % (unexistent child layer %)', topogeom.layer_id, topogeom.topology_id, plyr.child_id;
     END IF;
 
-    sql := 'SELECT st_multi(st_union(public.Geometry('
+    sql := 'SELECT public.st_multi(public.st_union(topology.Geometry('
       || quote_ident(clyr.feature_column)
       || '))) as geom FROM '
       || quote_ident(clyr.schema_name) || '.'
@@ -1286,15 +1341,15 @@ BEGIN
     --RAISE DEBUG '%', query;
     EXECUTE sql INTO geom;
 
-  ELSIF topogeom.type_ = 3 THEN -- [multi]polygon -- }{
+  ELSIF topogeom.type = 3 THEN -- [multi]polygon -- }{
 
     sql := format(
       $$
 SELECT
   count(element_id),
-  ST_Multi(
-    ST_Union(
-      public.ST_GetFaceGeometry(
+  public.ST_Multi(
+    public.ST_Union(
+      topology.ST_GetFaceGeometry(
         %1$L,
         element_id
       )
@@ -1320,23 +1375,23 @@ AND element_type = 3
                 ' casted to geometry with srid %',
                 toposrid,
                 elements_count,
-                ST_Srid(geom)
+                public.ST_Srid(geom)
     ;
 #endif
 
-  ELSIF topogeom.type_ = 2 THEN -- [multi]line -- }{
+  ELSIF topogeom.type = 2 THEN -- [multi]line -- }{
 
     sql := format(
       $$
 SELECT
-  st_multi(
-    ST_LineMerge(
-      ST_Collect(
+  public.st_multi(
+    public.ST_LineMerge(
+      public.ST_Collect(
         CASE
           WHEN r.element_id > 0 THEN
             e.geom
           ELSE
-            ST_Reverse(e.geom)
+            public.ST_Reverse(e.geom)
         END
       )
     )
@@ -1349,12 +1404,12 @@ AND abs(r.element_id) = e.edge_id
       $$,
       toponame
     );
-    EXECUTE sql USING topogeom INTO geom;
+    EXECUTE sql INTO geom USING topogeom;
 
-  ELSIF topogeom.type_ = 1 THEN -- [multi]point -- }{
+  ELSIF topogeom.type = 1 THEN -- [multi]point -- }{
 
     sql :=
-      'SELECT st_multi(st_union(n.geom)) as g FROM '
+      'SELECT public.st_multi(public.st_union(n.geom)) as g FROM '
       || quote_ident(toponame) || '.node n, '
       || quote_ident(toponame) || '.relation r '
          ' WHERE r.topogeo_id = ' || topogeom.id
@@ -1363,24 +1418,24 @@ AND abs(r.element_id) = e.edge_id
          ' AND r.element_id = n.node_id';
     EXECUTE sql INTO geom;
 
-  ELSIF topogeom.type_ = 4 THEN -- mixed collection -- }{
+  ELSIF topogeom.type = 4 THEN -- mixed collection -- }{
 
-    sql := 'WITH areas AS ( SELECT ST_Union('
-         'public.ST_GetFaceGeometry('
+    sql := 'WITH areas AS ( SELECT public.ST_Union('
+         'topology.ST_GetFaceGeometry('
       || quote_literal(toponame) || ','
       || 'element_id)) as g FROM '
       || quote_ident(toponame)
       || '.relation WHERE topogeo_id = '
       || topogeom.id || ' AND layer_id = '
       || topogeom.layer_id || ' AND element_type = 3), '
-         'lines AS ( SELECT ST_LineMerge(ST_Collect(e.geom)) as g FROM '
+         'lines AS ( SELECT public.ST_LineMerge(public.ST_Collect(e.geom)) as g FROM '
       || quote_ident(toponame) || '.edge e, '
       || quote_ident(toponame) || '.relation r '
          ' WHERE r.topogeo_id = ' || topogeom.id
       || ' AND r.layer_id = ' || topogeom.layer_id
       || ' AND r.element_type = 2 '
          ' AND abs(r.element_id) = e.edge_id ), '
-         ' points as ( SELECT st_union(n.geom) as g FROM '
+         ' points as ( SELECT public.st_union(n.geom) as g FROM '
       || quote_ident(toponame) || '.node n, '
       || quote_ident(toponame) || '.relation r '
          ' WHERE r.topogeo_id = ' || topogeom.id
@@ -1389,26 +1444,26 @@ AND abs(r.element_id) = e.edge_id
          ' AND r.element_id = n.node_id ), '
          ' un as ( SELECT g FROM areas UNION ALL SELECT g FROM lines '
          '          UNION ALL SELECT g FROM points ) '
-         'SELECT ST_Multi(ST_Collect(g)) FROM un';
+         'SELECT public.ST_Multi(public.ST_Collect(g)) FROM un';
     EXECUTE sql INTO geom;
 
   ELSE -- }{
 
-    RAISE EXCEPTION 'Invalid TopoGeometries (unknown type %)', topogeom.type_;
+    RAISE EXCEPTION 'Invalid TopoGeometries (unknown type %)', topogeom.type;
 
   END IF; -- }
 
   IF geom IS NULL THEN
-    IF topogeom.type_ = 3 THEN -- [multi]polygon
+    IF topogeom.type = 3 THEN -- [multi]polygon
       geom := 'MULTIPOLYGON EMPTY';
-    ELSIF topogeom.type_ = 2 THEN -- [multi]line
+    ELSIF topogeom.type = 2 THEN -- [multi]line
       geom := 'MULTILINESTRING EMPTY';
-    ELSIF topogeom.type_ = 1 THEN -- [multi]point
+    ELSIF topogeom.type = 1 THEN -- [multi]point
       geom := 'MULTIPOINT EMPTY';
     ELSE
       geom := 'GEOMETRYCOLLECTION EMPTY';
     END IF;
-    geom := ST_SetSRID(geom, toposrid);
+    geom := public.ST_SetSRID(geom, toposrid);
   END IF;
 
   RETURN geom;
@@ -1418,16 +1473,16 @@ LANGUAGE 'plpgsql' VOLATILE STRICT;
 --} Geometry(TopoGeometry)
 
 -- 7.3+ explicit cast
-CREATE CAST (public.TopoGeometry AS Geometry) WITH FUNCTION public.Geometry(public.TopoGeometry) AS IMPLICIT;
+CREATE CAST (topology.TopoGeometry AS Geometry) WITH FUNCTION topology.Geometry(topology.TopoGeometry) AS IMPLICIT;
 
 --{
 --  CreateTopology(name, SRID, precision, hasZ)
 --
 -- Create a topology schema, add a topology info record
--- in the public.topology relation, return it's numeric
+-- in the topology.topology relation, return it's numeric
 -- id.
 --
-CREATE OR REPLACE FUNCTION public.CreateTopology(atopology varchar, srid integer, prec float8, hasZ boolean)
+CREATE OR REPLACE FUNCTION topology.CreateTopology(atopology varchar, srid integer, prec float8, hasZ boolean)
 RETURNS integer
 AS
 $$
@@ -1451,7 +1506,7 @@ BEGIN
   END IF;
 
   ------ Fetch next id for the new topology
-  FOR rec IN SELECT nextval('public.topology_id_seq')
+  FOR rec IN SELECT nextval('topology.topology_id_seq')
   LOOP
     topology_id = rec.nextval;
   END LOOP;
@@ -1467,7 +1522,7 @@ BEGIN
 
   -- Add mbr column to the face table
   EXECUTE
-  'SELECT AddGeometryColumn('||quote_literal(atopology)
+  'SELECT public.AddGeometryColumn('||quote_literal(atopology)
   ||',''face'',''mbr'','||quote_literal(srid)
   ||',''POLYGON'',2)'; -- 2d only mbr is good enough
 
@@ -1498,7 +1553,7 @@ BEGIN
 
   -- Add geometry column to the node table
   EXECUTE
-  'SELECT AddGeometryColumn('||quote_literal(atopology)
+  'SELECT public.AddGeometryColumn('||quote_literal(atopology)
   ||',''node'',''geom'','||quote_literal(srid)
   ||',''POINT'',' || ndims || ')';
 
@@ -1554,7 +1609,7 @@ BEGIN
 
   -- Add geometry column to the edge_data table
   EXECUTE
-  'SELECT AddGeometryColumn('||quote_literal(atopology)
+  'SELECT public.AddGeometryColumn('||quote_literal(atopology)
   ||',''edge_data'',''geom'','||quote_literal(srid)
   ||',''LINESTRING'',' || ndims || ')';
 
@@ -1627,7 +1682,7 @@ BEGIN
   'CREATE TRIGGER relation_integrity_checks '
      'BEFORE UPDATE OR INSERT ON '
   || quote_ident(atopology) || '.relation FOR EACH ROW '
-     ' EXECUTE PROCEDURE public.RelationTrigger('
+     ' EXECUTE PROCEDURE topology.RelationTrigger('
   ||topology_id||','||quote_literal(atopology)||')';
   --------------} END OF relation CREATION
 
@@ -1674,7 +1729,7 @@ BEGIN
   -- TODO: consider also adding an index on node.containing_face
 
   ------- Add record to the "topology" metadata table
-  EXECUTE 'INSERT INTO public.topology '
+  EXECUTE 'INSERT INTO topology.topology '
     || '(id, name, srid, precision, hasZ) VALUES ('
     || quote_literal(topology_id) || ','
     || quote_literal(atopology) || ','
@@ -1692,21 +1747,21 @@ LANGUAGE 'plpgsql' VOLATILE STRICT;
 --{ CreateTopology wrappers for unspecified srid or precision or hasZ
 
 --  CreateTopology(name, SRID, precision) -- hasZ = false
-CREATE OR REPLACE FUNCTION public.CreateTopology(toponame varchar, srid integer, prec float8)
+CREATE OR REPLACE FUNCTION topology.CreateTopology(toponame varchar, srid integer, prec float8)
 RETURNS integer AS
-' SELECT public.CreateTopology($1, $2, $3, false);'
+' SELECT topology.CreateTopology($1, $2, $3, false);'
 LANGUAGE 'sql' VOLATILE STRICT;
 
 --  CreateTopology(name, SRID) -- precision = 0
-CREATE OR REPLACE FUNCTION public.CreateTopology(varchar, integer)
+CREATE OR REPLACE FUNCTION topology.CreateTopology(varchar, integer)
 RETURNS integer AS
-' SELECT public.CreateTopology($1, $2, 0); '
+' SELECT topology.CreateTopology($1, $2, 0); '
 LANGUAGE 'sql' VOLATILE STRICT;
 
 --  CreateTopology(name) -- srid = unknown, precision = 0
-CREATE OR REPLACE FUNCTION public.CreateTopology(varchar)
+CREATE OR REPLACE FUNCTION topology.CreateTopology(varchar)
 RETURNS integer AS
-$$ SELECT public.CreateTopology($1, ST_SRID('POINT EMPTY'::geometry), 0); $$
+$$ SELECT topology.CreateTopology($1, public.ST_SRID('POINT EMPTY'::public.geometry), 0); $$
 LANGUAGE 'sql' VOLATILE STRICT;
 
 --} CreateTopology
@@ -1716,7 +1771,7 @@ LANGUAGE 'sql' VOLATILE STRICT;
 --
 -- Drops a topology schema getting rid of every dependent object.
 --
-CREATE OR REPLACE FUNCTION public.DropTopology(atopology varchar)
+CREATE OR REPLACE FUNCTION topology.DropTopology(atopology varchar)
 RETURNS text
 AS
 $$
@@ -1725,10 +1780,14 @@ DECLARE
   rec RECORD;
 BEGIN
   -- Get topology id
-  SELECT id INTO topoid
-    FROM public.topology WHERE name = atopology;
+  BEGIN
+    SELECT id INTO topoid
+      FROM topology.topology WHERE name = atopology;
+  EXCEPTION WHEN NO_DATA_FOUND THEN
+    topoid := NULL;
+  END;
 
-  IF NOT FOUND THEN
+  IF topoid IS NULL THEN
     RAISE EXCEPTION 'Topology % does not exist', quote_literal(atopology);
   END IF;
 
@@ -1736,21 +1795,21 @@ BEGIN
     quote_literal(atopology), topoid;
 
   -- Drop all layers in the topology
-  FOR rec IN EXECUTE 'SELECT * FROM public.layer WHERE '
+  FOR rec IN EXECUTE 'SELECT * FROM topology.layer WHERE '
     || ' topology_id = ' || topoid
   LOOP
 
-    EXECUTE 'SELECT public.DropTopoGeometryColumn('
+    EXECUTE 'SELECT topology.DropTopoGeometryColumn('
       || quote_literal(rec.schema_name)
       || ','
       || quote_literal(rec.table_name)
       || ','
-      || quote_literal(rec.feature_column)
+      || quote_nullable(rec.feature_column)
       || ')';
   END LOOP;
 
-  -- Delete record from public.topology
-  EXECUTE 'DELETE FROM public.topology WHERE id = '
+  -- Delete record from topology.topology
+  EXECUTE 'DELETE FROM topology.topology WHERE id = '
     || topoid;
 
   -- Drop the schema (if it exists)
@@ -1812,16 +1871,21 @@ LANGUAGE 'plpgsql' VOLATILE STRICT;
 #include "sql/manage/ValidateTopologyRelation.sql.in"
 
 
-CREATE OR REPLACE FUNCTION public.postgis_topology_scripts_installed() RETURNS text
+CREATE OR REPLACE FUNCTION topology.postgis_topology_scripts_installed() RETURNS text
 	AS _POSTGIS_SQL_SELECT_POSTGIS_SCRIPTS_VERSION
 	LANGUAGE 'sql' IMMUTABLE;
 
 -- Make sure topology is in database search path --
-SELECT public.AddToSearchPath('topology');
+-- Wrapped in DO block because openGauss execute_sql_string skips top-level SELECT in extension scripts
+DO $$
+BEGIN
+	PERFORM topology.AddToSearchPath('topology');
+END
+$$;
 
 -- Make metadata tables publically visible
 -- See https://trac.osgeo.org/postgis/ticket/4575
-GRANT SELECT ON public.topology TO PUBLIC;
-GRANT SELECT ON public.layer TO PUBLIC;
+GRANT SELECT ON topology.topology TO PUBLIC;
+GRANT SELECT ON topology.layer TO PUBLIC;
 
 COMMIT;

@@ -28,6 +28,7 @@
 
 #include "liblwgeom_internal.h" /* for gbox_clone */
 #include "liblwgeom_topo.h"
+#include "liblwgeom_topo_internal.h" /* for LWT_BE_IFACE_T */
 
 /*#define POSTGIS_DEBUG_LEVEL 1*/
 #include "lwgeom_log.h"
@@ -35,6 +36,7 @@
 #include "pgsql_compat.h"
 
 #include <stdarg.h>
+#include <pthread.h>
 
 #ifndef __GNUC__
 # define __attribute__ (x)
@@ -53,11 +55,8 @@
  */
 PG_MODULE_MAGIC;
 
-LWT_BE_IFACE* be_iface;
-MemoryContext topology_shared_context;
-
 /*
- * Private data we'll use for this backend
+ * Private data we'll use for this backend (thread-local for openGauss)
  */
 #define MAXERRLEN 256
 struct LWT_BE_DATA_T
@@ -77,18 +76,23 @@ struct LWT_BE_DATA_T
   int topoLoadFailMessageFlavor; /* 0:sql, 1:AddPoint */
 };
 
-LWT_BE_DATA be_data;
+static THR_LOCAL LWT_BE_DATA be_data;
+static THR_LOCAL LWT_BE_IFACE be_iface_storage;
+static THR_LOCAL LWT_BE_IFACE* be_iface = NULL;
 
 struct LWT_BE_TOPOLOGY_T
 {
   LWT_BE_DATA* be_data;
   char *name;
+  const char *quoted_name;
   int id;
   int32_t srid;
   double precision;
   int hasZ;
   Oid geometryOID;
 };
+
+static int cb_freeTopology(LWT_BE_TOPOLOGY* topo);
 
 /* utility funx */
 
@@ -171,28 +175,15 @@ cb_loadTopologyByName(const LWT_BE_DATA* be, const char *name)
   MemoryContext oldcontext = CurrentMemoryContext;
   Datum values[1];
   Oid argtypes[1];
-  static SPIPlanPtr plan = NULL;
 
   argtypes[0] = CSTRINGOID;
   sql =
-    "SELECT id,srid,precision,null::geometry "
-    "FROM public.topology WHERE name = $1::varchar";
-  if ( ! plan ) /* prepare on first call */
-  {
-    plan = SPI_prepare(sql, 1, argtypes);
-    if ( ! plan )
-    {
-      cberror(be, "unexpected return (%d) from query preparation: %s",
-              SPI_result, sql);
-      return NULL;
-    }
-    SPI_keepplan(plan);
-    /* SPI_freeplan to free, eventually */
-  }
+    "SELECT id,srid,precision,null::public.geometry "
+    "FROM topology.topology WHERE name = $1::varchar";
 
   /* execute */
   values[0] = CStringGetDatum(name);
-  spi_result = SPI_execute_plan(plan, values, NULL, !be->data_changed, 1);
+  spi_result = SPI_execute_with_args(sql, 1, argtypes, values, NULL, !be->data_changed, 1, NULL);
   MemoryContextSwitchTo( oldcontext ); /* switch back */
   if ( spi_result != SPI_OK_SELECT )
   {
@@ -203,7 +194,7 @@ cb_loadTopologyByName(const LWT_BE_DATA* be, const char *name)
   {
     if ( be->topoLoadFailMessageFlavor == 1 )
     {
-      cberror(be, "No topology with name \"%s\" in public.topology", name);
+      cberror(be, "No topology with name \"%s\" in topology.topology", name);
     }
     else
     {
@@ -217,15 +208,17 @@ cb_loadTopologyByName(const LWT_BE_DATA* be, const char *name)
     return NULL;
   }
 
-  topo = palloc(sizeof(LWT_BE_TOPOLOGY));
+  topo = (LWT_BE_TOPOLOGY *)palloc(sizeof(LWT_BE_TOPOLOGY));
   topo->be_data = (LWT_BE_DATA *)be; /* const cast.. */
   topo->name = pstrdup(name);
+  topo->quoted_name = quote_identifier(topo->name);
   topo->hasZ = 0;
 
   dat = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
   if ( isnull )
   {
     cberror(be, "Topology '%s' has null identifier", name);
+    cb_freeTopology(topo);
     SPI_freetuptable(SPI_tuptable);
     return NULL;
   }
@@ -235,6 +228,7 @@ cb_loadTopologyByName(const LWT_BE_DATA* be, const char *name)
   if ( isnull )
   {
     cberror(be, "Topology '%s' has null SRID", name);
+    cb_freeTopology(topo);
     SPI_freetuptable(SPI_tuptable);
     return NULL;
   }
@@ -290,6 +284,8 @@ cb_topoGetPrecision(const LWT_BE_TOPOLOGY* topo)
 static int
 cb_freeTopology(LWT_BE_TOPOLOGY* topo)
 {
+  if ( topo->quoted_name && topo->quoted_name != topo->name )
+    pfree((void *)topo->quoted_name);
   pfree(topo->name);
   pfree(topo);
   return 1;
@@ -398,7 +394,7 @@ addEdgeValues(StringInfo str, const LWT_ISO_EDGE *edge, int fields, int fullEdge
     if ( edge->geom )
     {
 	    hexewkb = lwgeom_to_hexwkb_buffer(lwline_as_lwgeom(edge->geom), WKB_EXTENDED);
-	    appendStringInfo(str, "%s'%s'::geometry", sep, hexewkb);
+	    appendStringInfo(str, "%s'%s'::public.geometry", sep, hexewkb);
 	    lwfree(hexewkb);
     }
     else
@@ -498,7 +494,7 @@ addEdgeUpdate(StringInfo str, const LWT_ISO_EDGE* edge, int fields,
   {
     appendStringInfo(str, "%sgeom", sep);
     hexewkb = lwgeom_to_hexwkb_buffer(lwline_as_lwgeom(edge->geom), WKB_EXTENDED);
-    appendStringInfo(str, "%s'%s'::geometry", op, hexewkb);
+    appendStringInfo(str, "%s'%s'::public.geometry", op, hexewkb);
     lwfree(hexewkb);
   }
 }
@@ -552,7 +548,7 @@ addNodeUpdate(StringInfo str, const LWT_ISO_NODE* node, int fields,
   {
     appendStringInfo(str, "%sgeom", sep);
     hexewkb = lwgeom_to_hexwkb_buffer(lwpoint_as_lwgeom(node->geom), WKB_EXTENDED);
-    appendStringInfo(str, "%s'%s'::geometry", op, hexewkb);
+    appendStringInfo(str, "%s'%s'::public.geometry", op, hexewkb);
     lwfree(hexewkb);
   }
 }
@@ -625,12 +621,12 @@ addNodeValues(StringInfo str, const LWT_ISO_NODE *node, int fields)
     if ( node->geom )
     {
 	    hexewkb = lwgeom_to_hexwkb_buffer(lwpoint_as_lwgeom(node->geom), WKB_EXTENDED);
-	    appendStringInfo(str, "%s'%s'::geometry", sep, hexewkb);
+	    appendStringInfo(str, "%s'%s'::public.geometry", sep, hexewkb);
 	    lwfree(hexewkb);
     }
     else
     {
-      appendStringInfo(str, "%snull::geometry", sep);
+      appendStringInfo(str, "%snull::public.geometry", sep);
     }
   }
 
@@ -651,13 +647,13 @@ addFaceValues(StringInfo str, LWT_ISO_FACE *face, int32_t srid)
     {
       char *hexbox;
       hexbox = _box2d_to_hexwkb(face->mbr, srid);
-      appendStringInfo(str, ",ST_Envelope('%s'::geometry))", hexbox);
+      appendStringInfo(str, ",public.ST_Envelope('%s'::public.geometry))", hexbox);
       lwfree(hexbox);
     }
   }
   else
   {
-    appendStringInfoString(str, ",null::geometry)");
+    appendStringInfoString(str, ",null::public.geometry)");
   }
 }
 
@@ -793,16 +789,11 @@ fillEdgeFields(LWT_ISO_EDGE* edge, HeapTuple row, TupleDesc rowdesc, int fields)
     dat = SPI_getbinval(row, rowdesc, ++colno, &isnull);
     if ( ! isnull )
     {
-      {
-        MemoryContext oldcontext = CurrentMemoryContext;
-        geom = (GSERIALIZED *)PG_DETOAST_DATUM(dat);
-        lwg = lwgeom_from_gserialized(geom);
-        MemoryContextSwitchTo( topology_shared_context );
-        edge->geom = lwgeom_as_lwline(lwgeom_clone_deep(lwg));
-        MemoryContextSwitchTo( oldcontext ); /* switch back */
-        lwgeom_free(lwg);
-        if ( DatumGetPointer(dat) != (Pointer)geom ) pfree(geom); /* IF_COPY */
-      }
+      geom = (GSERIALIZED *)PG_DETOAST_DATUM(dat);
+      lwg = lwgeom_from_gserialized(geom);
+      edge->geom = lwgeom_as_lwline(lwgeom_clone_deep(lwg));
+      lwgeom_free(lwg);
+      if ( DatumGetPointer(dat) != (Pointer)geom ) pfree(geom); /* IF_COPY */
     }
     else
     {
@@ -928,7 +919,7 @@ cb_getEdgeById(const LWT_BE_TOPOLOGY *topo, const LWT_ELEMID *ids, uint64_t *num
   initStringInfo(sql);
   appendStringInfoString(sql, "SELECT ");
   addEdgeFields(sql, fields, 0);
-  appendStringInfo(sql, " FROM \"%s\".edge_data", topo->name);
+  appendStringInfo(sql, " FROM %s.edge_data", topo->quoted_name);
   appendStringInfoString(sql, " WHERE edge_id IN (");
   // add all identifiers here
   for (i=0; i<*numelems; ++i)
@@ -956,7 +947,7 @@ cb_getEdgeById(const LWT_BE_TOPOLOGY *topo, const LWT_ELEMID *ids, uint64_t *num
     return NULL;
   }
 
-  edges = palloc( sizeof(LWT_ISO_EDGE) * *numelems );
+  edges = (LWT_ISO_EDGE *)palloc( sizeof(LWT_ISO_EDGE) * *numelems );
   for ( i=0; i<*numelems; ++i )
   {
     HeapTuple row = SPI_tuptable->vals[i];
@@ -982,7 +973,7 @@ cb_getEdgeByNode(const LWT_BE_TOPOLOGY *topo, const LWT_ELEMID *ids, uint64_t *n
   initStringInfo(sql);
   appendStringInfoString(sql, "SELECT ");
   addEdgeFields(sql, fields, 0);
-  appendStringInfo(sql, " FROM \"%s\".edge_data", topo->name);
+  appendStringInfo(sql, " FROM %s.edge_data", topo->quoted_name);
   appendStringInfoString(sql, " WHERE start_node IN (");
   // add all identifiers here
   for (i=0; i<*numelems; ++i)
@@ -1018,7 +1009,7 @@ cb_getEdgeByNode(const LWT_BE_TOPOLOGY *topo, const LWT_ELEMID *ids, uint64_t *n
     return NULL;
   }
 
-  edges = palloc( sizeof(LWT_ISO_EDGE) * *numelems );
+  edges = (LWT_ISO_EDGE *)palloc( sizeof(LWT_ISO_EDGE) * *numelems );
   for ( i=0; i<*numelems; ++i )
   {
     HeapTuple row = SPI_tuptable->vals[i];
@@ -1046,17 +1037,17 @@ cb_getEdgeByFace(const LWT_BE_TOPOLOGY *topo, const LWT_ELEMID *ids, uint64_t *n
   int nargs = 1;
   GSERIALIZED *gser = NULL;
 
-  datum_ids = palloc(sizeof(Datum)*(*numelems));
+  datum_ids = (Datum *)palloc(sizeof(Datum)*(*numelems));
   for (i=0; i<*numelems; ++i) datum_ids[i] = Int32GetDatum(ids[i]);
   array_ids = construct_array(datum_ids, *numelems, INT4OID, 4, true, 's');
 
   initStringInfo(sql);
   appendStringInfoString(sql, "SELECT ");
   addEdgeFields(sql, fields, 0);
-  appendStringInfo(sql, " FROM \"%s\".edge_data"
+  appendStringInfo(sql, " FROM %s.edge_data"
                    " WHERE ( left_face = ANY($1) "
                    " OR right_face = ANY ($1) )",
-                   topo->name);
+                   topo->quoted_name);
 
   values[0] = PointerGetDatum(array_ids);
   argtypes[0] = INT4ARRAYOID;
@@ -1066,7 +1057,7 @@ cb_getEdgeByFace(const LWT_BE_TOPOLOGY *topo, const LWT_ELEMID *ids, uint64_t *n
     LWGEOM *g = _box2d_to_lwgeom(box, topo->srid);
     gser = geometry_serialize(g);
     lwgeom_free(g);
-    appendStringInfo(sql, " AND geom && $2");
+    appendStringInfo(sql, " AND geom OPERATOR(public.&&) $2");
 
     values[1] = PointerGetDatum(gser);
     argtypes[1] = topo->geometryOID;
@@ -1097,7 +1088,7 @@ cb_getEdgeByFace(const LWT_BE_TOPOLOGY *topo, const LWT_ELEMID *ids, uint64_t *n
     return NULL;
   }
 
-  edges = palloc( sizeof(LWT_ISO_EDGE) * *numelems );
+  edges = (LWT_ISO_EDGE *)palloc( sizeof(LWT_ISO_EDGE) * *numelems );
   for ( i=0; i<*numelems; ++i )
   {
     HeapTuple row = SPI_tuptable->vals[i];
@@ -1122,7 +1113,7 @@ cb_getFacesById(const LWT_BE_TOPOLOGY *topo, const LWT_ELEMID *ids, uint64_t *nu
   initStringInfo(sql);
   appendStringInfoString(sql, "SELECT ");
   addFaceFields(sql, fields);
-  appendStringInfo(sql, " FROM \"%s\".face", topo->name);
+  appendStringInfo(sql, " FROM %s.face", topo->quoted_name);
   appendStringInfoString(sql, " WHERE face_id IN (");
   // add all identifiers here
   for (i=0; i<*numelems; ++i)
@@ -1152,7 +1143,7 @@ cb_getFacesById(const LWT_BE_TOPOLOGY *topo, const LWT_ELEMID *ids, uint64_t *nu
     return NULL;
   }
 
-  faces = palloc( sizeof(LWT_ISO_EDGE) * *numelems );
+  faces = (LWT_ISO_FACE *)palloc( sizeof(LWT_ISO_FACE) * *numelems );
   for ( i=0; i<*numelems; ++i )
   {
     HeapTuple row = SPI_tuptable->vals[i];
@@ -1179,15 +1170,15 @@ cb_getRingEdges(const LWT_BE_TOPOLOGY *topo, LWT_ELEMID edge, uint64_t *numelems
   appendStringInfo(sql, "WITH RECURSIVE edgering AS ( "
                    "SELECT %" LWTFMT_ELEMID
                    " as signed_edge_id, edge_id, next_left_edge, next_right_edge "
-                   "FROM \"%s\".edge_data WHERE edge_id = %" LWTFMT_ELEMID " UNION "
+                   "FROM %s.edge_data WHERE edge_id = %" LWTFMT_ELEMID " UNION "
                    "SELECT CASE WHEN "
                    "p.signed_edge_id < 0 THEN p.next_right_edge ELSE p.next_left_edge END, "
                    "e.edge_id, e.next_left_edge, e.next_right_edge "
-                   "FROM \"%s\".edge_data e, edgering p WHERE "
+                   "FROM %s.edge_data e, edgering p WHERE "
                    "e.edge_id = CASE WHEN p.signed_edge_id < 0 THEN "
                    "abs(p.next_right_edge) ELSE abs(p.next_left_edge) END ) "
                    "SELECT * FROM edgering",
-                   edge, topo->name, ABS(edge), topo->name);
+                   edge, topo->quoted_name, ABS(edge), topo->quoted_name);
   if ( limit )
   {
     ++limit; /* so we know if we hit it */
@@ -1225,7 +1216,7 @@ cb_getRingEdges(const LWT_BE_TOPOLOGY *topo, LWT_ELEMID edge, uint64_t *numelems
 	  return NULL;
   }
 
-  edges = palloc( sizeof(LWT_ELEMID) * *numelems );
+  edges = (LWT_ELEMID *)palloc( sizeof(LWT_ELEMID) * *numelems );
   rowdesc = SPI_tuptable->tupdesc;
   for ( i=0; i<*numelems; ++i )
   {
@@ -1299,7 +1290,7 @@ cb_getNodeById(const LWT_BE_TOPOLOGY *topo, const LWT_ELEMID *ids, uint64_t *num
   initStringInfo(sql);
   appendStringInfoString(sql, "SELECT ");
   addNodeFields(sql, fields);
-  appendStringInfo(sql, " FROM \"%s\".node", topo->name);
+  appendStringInfo(sql, " FROM %s.node", topo->quoted_name);
   appendStringInfoString(sql, " WHERE node_id IN (");
   // add all identifiers here
   for (i=0; i<*numelems; ++i)
@@ -1326,7 +1317,7 @@ cb_getNodeById(const LWT_BE_TOPOLOGY *topo, const LWT_ELEMID *ids, uint64_t *num
     return NULL;
   }
 
-  nodes = palloc( sizeof(LWT_ISO_NODE) * *numelems );
+  nodes = (LWT_ISO_NODE *)palloc( sizeof(LWT_ISO_NODE) * *numelems );
   for ( i=0; i<*numelems; ++i )
   {
     HeapTuple row = SPI_tuptable->vals[i];
@@ -1352,7 +1343,7 @@ cb_getNodeByFace(const LWT_BE_TOPOLOGY *topo, const LWT_ELEMID *ids, uint64_t *n
   initStringInfo(sql);
   appendStringInfoString(sql, "SELECT ");
   addNodeFields(sql, fields);
-  appendStringInfo(sql, " FROM \"%s\".node", topo->name);
+  appendStringInfo(sql, " FROM %s.node", topo->quoted_name);
   appendStringInfoString(sql, " WHERE containing_face IN (");
   // add all identifiers here
   for (i=0; i<*numelems; ++i)
@@ -1363,7 +1354,7 @@ cb_getNodeByFace(const LWT_BE_TOPOLOGY *topo, const LWT_ELEMID *ids, uint64_t *n
   if ( box )
   {
     hexbox = _box2d_to_hexwkb(box, topo->srid);
-    appendStringInfo(sql, " AND geom && '%s'::geometry", hexbox);
+    appendStringInfo(sql, " AND geom OPERATOR(public.&&) '%s'::public.geometry", hexbox);
     lwfree(hexbox);
   }
   POSTGIS_DEBUGF(1, "cb_getNodeByFace query: %s", sql->data);
@@ -1386,7 +1377,7 @@ cb_getNodeByFace(const LWT_BE_TOPOLOGY *topo, const LWT_ELEMID *ids, uint64_t *n
     return NULL;
   }
 
-  nodes = palloc( sizeof(LWT_ISO_NODE) * *numelems );
+  nodes = (LWT_ISO_NODE *)palloc( sizeof(LWT_ISO_NODE) * *numelems );
   for ( i=0; i<*numelems; ++i )
   {
     HeapTuple row = SPI_tuptable->vals[i];
@@ -1425,16 +1416,16 @@ cb_getEdgeWithinDistance2D(const LWT_BE_TOPOLOGY *topo,
     appendStringInfoString(sql, "SELECT ");
     addEdgeFields(sql, fields, 0);
   }
-  appendStringInfo(sql, " FROM \"%s\".edge_data", topo->name);
+  appendStringInfo(sql, " FROM %s.edge_data", topo->quoted_name);
   // TODO: use binary cursor here ?
   hexewkb = lwgeom_to_hexwkb_buffer(lwpoint_as_lwgeom(pt), WKB_EXTENDED);
   if ( dist )
   {
-    appendStringInfo(sql, " WHERE ST_DWithin('%s'::geometry, geom, %g)", hexewkb, dist);
+    appendStringInfo(sql, " WHERE public.ST_DWithin('%s'::public.geometry, geom, %g)", hexewkb, dist);
   }
   else
   {
-    appendStringInfo(sql, " WHERE ST_Within('%s'::geometry, geom)", hexewkb);
+    appendStringInfo(sql, " WHERE public.ST_Within('%s'::public.geometry, geom)", hexewkb);
   }
   lwfree(hexewkb);
   if ( elems_requested == -1 )
@@ -1485,7 +1476,7 @@ cb_getEdgeWithinDistance2D(const LWT_BE_TOPOLOGY *topo,
     return NULL;
   }
 
-  edges = palloc( sizeof(LWT_ISO_EDGE) * *numelems );
+  edges = (LWT_ISO_EDGE *)palloc( sizeof(LWT_ISO_EDGE) * *numelems );
   for ( i=0; i<*numelems; ++i )
   {
     HeapTuple row = SPI_tuptable->vals[i];
@@ -1531,17 +1522,17 @@ cb_getNodeWithinDistance2D(const LWT_BE_TOPOLOGY *topo,
       appendStringInfo(sql, "*");
     }
   }
-  appendStringInfo(sql, " FROM \"%s\".node", topo->name);
+  appendStringInfo(sql, " FROM %s.node", topo->quoted_name);
   // TODO: use binary cursor here ?
   hexewkb = lwgeom_to_hexwkb_buffer(lwpoint_as_lwgeom(pt), WKB_EXTENDED);
   if ( dist )
   {
-    appendStringInfo(sql, " WHERE ST_DWithin(geom, '%s'::geometry, %g)",
+    appendStringInfo(sql, " WHERE public.ST_DWithin(geom, '%s'::public.geometry, %g)",
                      hexewkb, dist);
   }
   else
   {
-    appendStringInfo(sql, " WHERE ST_Equals(geom, '%s'::geometry)", hexewkb);
+    appendStringInfo(sql, " WHERE public.ST_Equals(geom, '%s'::public.geometry)", hexewkb);
   }
   lwfree(hexewkb);
   if ( elems_requested == -1 )
@@ -1593,7 +1584,7 @@ cb_getNodeWithinDistance2D(const LWT_BE_TOPOLOGY *topo,
   else
   {
     *numelems = SPI_processed;
-    nodes = palloc( sizeof(LWT_ISO_EDGE) * *numelems );
+    nodes = (LWT_ISO_NODE *)palloc( sizeof(LWT_ISO_NODE) * *numelems );
     for ( i=0; i<*numelems; ++i )
     {
       HeapTuple row = SPI_tuptable->vals[i];
@@ -1616,7 +1607,7 @@ cb_insertNodes(const LWT_BE_TOPOLOGY *topo, LWT_ISO_NODE *nodes, uint64_t numele
   uint64_t i;
 
   initStringInfo(sql);
-  appendStringInfo(sql, "INSERT INTO \"%s\".node (", topo->name);
+  appendStringInfo(sql, "INSERT INTO %s.node (", topo->quoted_name);
   addNodeFields(sql, LWT_COL_NODE_ALL);
   appendStringInfoString(sql, ") VALUES ");
   for ( i=0; i<numelems; ++i )
@@ -1677,7 +1668,7 @@ cb_insertEdges(const LWT_BE_TOPOLOGY *topo, LWT_ISO_EDGE *edges, uint64_t numele
 
   initStringInfo(sql);
   /* NOTE: we insert into "edge", on which an insert rule is defined */
-  appendStringInfo(sql, "INSERT INTO \"%s\".edge_data (", topo->name);
+  appendStringInfo(sql, "INSERT INTO %s.edge_data (", topo->quoted_name);
   addEdgeFields(sql, LWT_COL_EDGE_ALL, 1);
   appendStringInfoString(sql, ") VALUES ");
   for ( i=0; i<numelems; ++i )
@@ -1738,7 +1729,7 @@ cb_insertFaces(const LWT_BE_TOPOLOGY *topo, LWT_ISO_FACE *faces, uint64_t numele
   int needsFaceIdReturn = 0;
 
   initStringInfo(sql);
-  appendStringInfo(sql, "INSERT INTO \"%s\".face (", topo->name);
+  appendStringInfo(sql, "INSERT INTO %s.face (", topo->quoted_name);
   addFaceFields(sql, LWT_COL_FACE_ALL);
   appendStringInfoString(sql, ") VALUES ");
   for ( i=0; i<numelems; ++i )
@@ -1800,7 +1791,7 @@ cb_updateEdges( const LWT_BE_TOPOLOGY* topo,
   StringInfo sql = &sqldata;
 
   initStringInfo(sql);
-  appendStringInfo(sql, "UPDATE \"%s\".edge_data SET ", topo->name);
+  appendStringInfo(sql, "UPDATE %s.edge_data SET ", topo->quoted_name);
   addEdgeUpdate( sql, upd_edge, upd_fields, 1, updSet );
   if ( exc_edge || sel_edge ) appendStringInfoString(sql, " WHERE ");
   if ( sel_edge )
@@ -1845,7 +1836,7 @@ cb_updateNodes( const LWT_BE_TOPOLOGY* topo,
   StringInfo sql = &sqldata;
 
   initStringInfo(sql);
-  appendStringInfo(sql, "UPDATE \"%s\".node SET ", topo->name);
+  appendStringInfo(sql, "UPDATE %s.node SET ", topo->quoted_name);
   addNodeUpdate( sql, upd_node, upd_fields, 1, updSet );
   if ( exc_node || sel_node ) appendStringInfoString(sql, " WHERE ");
   if ( sel_node )
@@ -1913,7 +1904,7 @@ cb_updateNodesById(const LWT_BE_TOPOLOGY *topo, const LWT_ISO_NODE *nodes, uint6
     if ( i ) appendStringInfoString(sql, ",");
     addNodeValues(sql, node, LWT_COL_NODE_NODE_ID|fields);
   }
-  appendStringInfo(sql, " ) UPDATE \"%s\".node n SET ", topo->name);
+  appendStringInfo(sql, " ) UPDATE %s.node n SET ", topo->quoted_name);
 
   /* TODO: turn the following into a function */
   if ( fields & LWT_COL_NODE_NODE_ID )
@@ -1973,13 +1964,13 @@ cb_updateFacesById( const LWT_BE_TOPOLOGY* topo,
     if ( i ) appendStringInfoChar(sql, ',');
 
     appendStringInfo(sql, "(%" LWTFMT_ELEMID
-                     ", ST_Envelope('%s'::geometry))",
+                     ", public.ST_Envelope('%s'::public.geometry))",
                      face->face_id, hexbox);
     lwfree(hexbox);
   }
-  appendStringInfo(sql, ") UPDATE \"%s\".face o SET mbr = i.mbr "
+  appendStringInfo(sql, ") UPDATE %s.face o SET mbr = i.mbr "
                    "FROM newfaces i WHERE o.face_id = i.id",
-                   topo->name);
+                   topo->quoted_name);
 
   POSTGIS_DEBUGF(1, "cb_updateFacesById query: %s", sql->data);
 
@@ -2029,7 +2020,7 @@ cb_updateEdgesById(const LWT_BE_TOPOLOGY *topo, const LWT_ISO_EDGE *edges, uint6
     if ( i ) appendStringInfoString(sql, ",");
     addEdgeValues(sql, edge, fields|LWT_COL_EDGE_EDGE_ID, 0);
   }
-  appendStringInfo(sql, ") UPDATE \"%s\".edge_data e SET ", topo->name);
+  appendStringInfo(sql, ") UPDATE %s.edge_data e SET ", topo->quoted_name);
 
   /* TODO: turn the following into a function */
   if ( fields & LWT_COL_EDGE_START_NODE )
@@ -2103,7 +2094,7 @@ cb_deleteEdges( const LWT_BE_TOPOLOGY* topo,
   StringInfo sql = &sqldata;
 
   initStringInfo(sql);
-  appendStringInfo(sql, "DELETE FROM \"%s\".edge_data WHERE ", topo->name);
+  appendStringInfo(sql, "DELETE FROM %s.edge_data WHERE ", topo->quoted_name);
   addEdgeUpdate( sql, sel_edge, sel_fields, 0, updSel );
 
   POSTGIS_DEBUGF(1, "cb_deleteEdges: %s", sql->data);
@@ -2137,9 +2128,17 @@ cb_getNextEdgeId( const LWT_BE_TOPOLOGY* topo )
   Datum dat;
   LWT_ELEMID edge_id;
 
-  initStringInfo(sql);
-  appendStringInfo(sql, "SELECT nextval('\"%s\".edge_data_edge_id_seq')",
-                   topo->name);
+  {
+    StringInfoData seqname;
+    char *quoted_seq;
+    initStringInfo(&seqname);
+    appendStringInfo(&seqname, "%s.edge_data_edge_id_seq", topo->quoted_name);
+    quoted_seq = quote_literal_cstr(seqname.data);
+    initStringInfo(sql);
+    appendStringInfo(sql, "SELECT nextval(%s)::bigint", quoted_seq);
+    pfree(quoted_seq);
+    pfree(seqname.data);
+  }
   spi_result = SPI_execute(sql->data, false, 0);
   MemoryContextSwitchTo( oldcontext ); /* switch back */
   if ( spi_result != SPI_OK_SELECT )
@@ -2193,10 +2192,10 @@ cb_updateTopoGeomEdgeSplit ( const LWT_BE_TOPOLOGY* topo,
   {
     appendStringInfoString(sql, "DELETE");
   }
-  appendStringInfo( sql, " FROM \"%s\".relation r %s public.layer l WHERE "
+  appendStringInfo( sql, " FROM %s.relation r %s topology.layer l WHERE "
                     "l.topology_id = %d AND l.level = 0 AND l.layer_id = r.layer_id "
                     "AND abs(r.element_id) = %" LWTFMT_ELEMID " AND r.element_type = 2",
-                    topo->name, (new_edge2 == -1 ? "," : "USING" ), topo->id, split_edge );
+                    topo->quoted_name, (new_edge2 == -1 ? "," : "USING" ), topo->id, split_edge );
   if ( new_edge2 != -1 )
   {
     appendStringInfo(sql, " RETURNING %s", proj);
@@ -2224,7 +2223,7 @@ cb_updateTopoGeomEdgeSplit ( const LWT_BE_TOPOLOGY* topo,
   if ( ntopogeoms )
   {
     resetStringInfo(sql);
-    appendStringInfo(sql, "INSERT INTO \"%s\".relation VALUES ", topo->name);
+    appendStringInfo(sql, "INSERT INTO %s.relation VALUES ", topo->quoted_name);
     for ( i=0; i<ntopogeoms; ++i )
     {
       HeapTuple row = SPI_tuptable->vals[i];
@@ -2326,10 +2325,10 @@ cb_updateTopoGeomFaceSplit ( const LWT_BE_TOPOLOGY* topo,
   {
     appendStringInfoString(sql, "DELETE");
   }
-  appendStringInfo( sql, " FROM \"%s\".relation r %s public.layer l WHERE "
+  appendStringInfo( sql, " FROM %s.relation r %s topology.layer l WHERE "
                     "l.topology_id = %d AND l.level = 0 AND l.layer_id = r.layer_id "
                     "AND abs(r.element_id) = %" LWTFMT_ELEMID " AND r.element_type = 3",
-                    topo->name, (new_face2 == -1 ? "," : "USING" ), topo->id, split_face );
+                    topo->quoted_name, (new_face2 == -1 ? "," : "USING" ), topo->id, split_face );
   if ( new_face2 != -1 )
   {
     appendStringInfo(sql, " RETURNING %s", proj);
@@ -2356,7 +2355,7 @@ cb_updateTopoGeomFaceSplit ( const LWT_BE_TOPOLOGY* topo,
   if ( ntopogeoms )
   {
     resetStringInfo(sql);
-    appendStringInfo(sql, "INSERT INTO \"%s\".relation VALUES ", topo->name);
+    appendStringInfo(sql, "INSERT INTO %s.relation VALUES ", topo->quoted_name);
     for ( i=0; i<ntopogeoms; ++i )
     {
       HeapTuple row = SPI_tuptable->vals[i];
@@ -2453,11 +2452,11 @@ cb_checkTopoGeomRemEdge ( const LWT_BE_TOPOLOGY* topo,
   initStringInfo(sql);
   appendStringInfo( sql, "SELECT r.topogeo_id, r.layer_id, "
                     "l.schema_name, l.table_name, l.feature_column FROM "
-                    "public.layer l INNER JOIN \"%s\".relation r "
+                    "topology.layer l INNER JOIN %s.relation r "
                     "ON (l.layer_id = r.layer_id) WHERE l.level = 0 AND "
                     "l.feature_type IN ( 2, 4 ) AND l.topology_id = %d"
                     " AND r.element_type = 2 AND abs(r.element_id) = %" LWTFMT_ELEMID,
-                    topo->name, topo->id, rem_edge );
+                    topo->quoted_name, topo->id, rem_edge );
 
   POSTGIS_DEBUGF(1, "cb_checkTopoGeomRemEdge query 1: %s", sql->data);
 
@@ -2506,8 +2505,8 @@ cb_checkTopoGeomRemEdge ( const LWT_BE_TOPOLOGY* topo,
     initStringInfo(sql);
     appendStringInfo( sql, "SELECT t.* FROM ( SELECT r.topogeo_id, "
                       "r.layer_id, l.schema_name, l.table_name, l.feature_column, "
-                      "array_agg(r.element_id) as elems FROM public.layer l "
-                      " INNER JOIN \"%s\".relation r ON (l.layer_id = r.layer_id) "
+                      "array_agg(r.element_id) as elems FROM topology.layer l "
+                      " INNER JOIN %s.relation r ON (l.layer_id = r.layer_id) "
                       "WHERE l.level = 0 and l.feature_type IN (3, 4) "
                       "AND l.topology_id = %d"
                       " AND r.element_type = 3 AND r.element_id = ANY (ARRAY[%" LWTFMT_ELEMID ",%" LWTFMT_ELEMID
@@ -2515,7 +2514,7 @@ cb_checkTopoGeomRemEdge ( const LWT_BE_TOPOLOGY* topo,
                       "l.table_name, l.feature_column ) t WHERE NOT t.elems @> ARRAY[%"
                       LWTFMT_ELEMID ",%" LWTFMT_ELEMID "]::int4[]",
 
-                      topo->name, topo->id,
+                      topo->quoted_name, topo->id,
                       face_left, face_right, face_left, face_right );
 
     POSTGIS_DEBUGF(1, "cb_checkTopoGeomRemEdge query 2: %s", sql->data);
@@ -2574,11 +2573,11 @@ cb_checkTopoGeomRemIsoEdge ( const LWT_BE_TOPOLOGY* topo,
   initStringInfo(sql);
   appendStringInfo( sql, "SELECT r.topogeo_id, r.layer_id, "
                     "l.schema_name, l.table_name, l.feature_column FROM "
-                    "public.layer l INNER JOIN \"%s\".relation r "
+                    "topology.layer l INNER JOIN %s.relation r "
                     "ON (l.layer_id = r.layer_id) WHERE l.level = 0 AND "
                     "l.feature_type IN ( 2, 4 ) AND l.topology_id = %d"
                     " AND r.element_type = 2 AND abs(r.element_id) = %" LWTFMT_ELEMID,
-                    topo->name, topo->id, rem_edge );
+                    topo->quoted_name, topo->id, rem_edge );
 
   POSTGIS_DEBUGF(1, "cb_checkTopoGeomRemIsoEdge query 1: %s", sql->data);
 
@@ -2635,15 +2634,15 @@ cb_checkTopoGeomRemNode ( const LWT_BE_TOPOLOGY* topo,
    * only one of the edges to be merged */
   appendStringInfo( sql, "SELECT t.* FROM ( SELECT r.topogeo_id, "
                     "r.layer_id, l.schema_name, l.table_name, l.feature_column, "
-                    "array_agg(abs(r.element_id)) as elems FROM public.layer l "
-                    " INNER JOIN \"%s\".relation r ON (l.layer_id = r.layer_id) "
+                    "array_agg(abs(r.element_id)) as elems FROM topology.layer l "
+                    " INNER JOIN %s.relation r ON (l.layer_id = r.layer_id) "
                     "WHERE l.level = 0 and l.feature_type in ( 2, 4 ) "
                     "AND l.topology_id = %d"
                     " AND r.element_type = 2 AND abs(r.element_id) = ANY (ARRAY[%" LWTFMT_ELEMID ",%" LWTFMT_ELEMID
                     "]::int4[]) group by r.topogeo_id, r.layer_id, l.schema_name, "
                     "l.table_name, l.feature_column ) t WHERE NOT t.elems @> ARRAY[%"
                     LWTFMT_ELEMID ",%" LWTFMT_ELEMID "]::int4[] LIMIT 1",
-                    topo->name, topo->id,
+                    topo->quoted_name, topo->id,
                     edge1, edge2, edge1, edge2 );
 
   POSTGIS_DEBUGF(1, "cb_checkTopoGeomRemNode query 1: %s", sql->data);
@@ -2685,14 +2684,14 @@ cb_checkTopoGeomRemNode ( const LWT_BE_TOPOLOGY* topo,
   resetStringInfo(sql);
   appendStringInfo( sql, "SELECT t.* FROM ( SELECT r.topogeo_id, "
                     "r.layer_id, l.schema_name, l.table_name, l.feature_column, "
-                    "array_agg(abs(r.element_id)) as elems FROM public.layer l "
-                    " INNER JOIN \"%s\".relation r ON (l.layer_id = r.layer_id) "
+                    "array_agg(abs(r.element_id)) as elems FROM topology.layer l "
+                    " INNER JOIN %s.relation r ON (l.layer_id = r.layer_id) "
                     "WHERE l.level = 0 and l.feature_type in ( 1, 4 ) "
                     "AND l.topology_id = %d"
                     " AND r.element_type = 1 AND r.element_id = %" LWTFMT_ELEMID
                     " group by r.topogeo_id, r.layer_id, l.schema_name, "
                     "l.table_name, l.feature_column ) t LIMIT 1",
-                    topo->name, topo->id,
+                    topo->quoted_name, topo->id,
                     rem_node );
 
   POSTGIS_DEBUGF(1, "cb_checkTopoGeomRemNode query 2: %s", sql->data);
@@ -2752,14 +2751,14 @@ cb_checkTopoGeomRemIsoNode ( const LWT_BE_TOPOLOGY* topo, LWT_ELEMID rem_node )
   resetStringInfo(sql);
   appendStringInfo( sql, "SELECT t.* FROM ( SELECT r.topogeo_id, "
                     "r.layer_id, l.schema_name, l.table_name, l.feature_column, "
-                    "array_agg(abs(r.element_id)) as elems FROM public.layer l "
-                    " INNER JOIN \"%s\".relation r ON (l.layer_id = r.layer_id) "
+                    "array_agg(abs(r.element_id)) as elems FROM topology.layer l "
+                    " INNER JOIN %s.relation r ON (l.layer_id = r.layer_id) "
                     "WHERE l.level = 0 and l.feature_type in ( 1, 4 ) "
                     "AND l.topology_id = %d"
                     " AND r.element_type = 1 AND r.element_id = %" LWTFMT_ELEMID
                     " group by r.topogeo_id, r.layer_id, l.schema_name, "
                     "l.table_name, l.feature_column ) t LIMIT 1",
-                    topo->name, topo->id,
+                    topo->quoted_name, topo->id,
                     rem_node );
 
   POSTGIS_DEBUGF(1, "cb_checkTopoGeomRemIsoNode query 2: %s", sql->data);
@@ -2816,14 +2815,14 @@ cb_updateTopoGeomFaceHeal ( const LWT_BE_TOPOLOGY* topo,
   {
     initStringInfo(sql);
     /* this query can be optimized */
-    appendStringInfo( sql, "DELETE FROM \"%s\".relation r "
-                      "USING public.layer l WHERE l.level = 0"
+    appendStringInfo( sql, "DELETE FROM %s.relation r "
+                      "USING topology.layer l WHERE l.level = 0"
                       " AND l.feature_type IN (3,4)"
                       " AND l.topology_id = %d AND l.layer_id = r.layer_id "
                       " AND r.element_type = 3"
                       " AND abs(r.element_id) IN ( %" LWTFMT_ELEMID ",%" LWTFMT_ELEMID ")"
                       " AND abs(r.element_id) != %" LWTFMT_ELEMID,
-                      topo->name, topo->id, face1, face2, newface );
+                      topo->quoted_name, topo->id, face1, face2, newface );
     POSTGIS_DEBUGF(1, "cb_updateTopoGeomFaceHeal query: %s", sql->data);
 
     spi_result = SPI_execute(sql->data, false, 0);
@@ -2841,13 +2840,13 @@ cb_updateTopoGeomFaceHeal ( const LWT_BE_TOPOLOGY* topo,
   {
     initStringInfo(sql);
     /* delete face1 */
-    appendStringInfo( sql, "DELETE FROM \"%s\".relation r "
-                      "USING public.layer l WHERE l.level = 0"
+    appendStringInfo( sql, "DELETE FROM %s.relation r "
+                      "USING topology.layer l WHERE l.level = 0"
                       " AND l.feature_type IN (3,4)"
                       " AND l.topology_id = %d AND l.layer_id = r.layer_id "
                       " AND r.element_type = 3"
                       " AND abs(r.element_id) = %" LWTFMT_ELEMID,
-                      topo->name, topo->id, face1 );
+                      topo->quoted_name, topo->id, face1 );
     POSTGIS_DEBUGF(1, "cb_updateTopoGeomFaceHeal query 1: %s", sql->data);
 
     spi_result = SPI_execute(sql->data, false, 0);
@@ -2863,14 +2862,14 @@ cb_updateTopoGeomFaceHeal ( const LWT_BE_TOPOLOGY* topo,
 
     initStringInfo(sql);
     /* update face2 to newface */
-    appendStringInfo( sql, "UPDATE \"%s\".relation r "
-                      "SET element_id = %" LWTFMT_ELEMID " FROM public.layer l "
+    appendStringInfo( sql, "UPDATE %s.relation r "
+                      "SET element_id = %" LWTFMT_ELEMID " FROM topology.layer l "
                       "WHERE l.level = 0 AND l.feature_type IN (3,4)"
                       " AND l.topology_id = %d"
                       " AND l.layer_id = r.layer_id"
                       " AND r.element_type = 3"
                       " AND r.element_id = %" LWTFMT_ELEMID,
-                      topo->name, newface, topo->id, face2 );
+                      topo->quoted_name, newface, topo->id, face2 );
     POSTGIS_DEBUGF(1, "cb_updateTopoGeomFaceHeal query 2: %s", sql->data);
 
     spi_result = SPI_execute(sql->data, false, 0);
@@ -2904,14 +2903,14 @@ cb_updateTopoGeomEdgeHeal ( const LWT_BE_TOPOLOGY* topo,
   {
     initStringInfo(sql);
     /* this query can be optimized */
-    appendStringInfo( sql, "DELETE FROM \"%s\".relation r "
-                      "USING public.layer l WHERE l.level = 0"
+    appendStringInfo( sql, "DELETE FROM %s.relation r "
+                      "USING topology.layer l WHERE l.level = 0"
                       " AND l.feature_type IN (2,4)"
                       " AND l.topology_id = %d AND l.layer_id = r.layer_id "
                       " AND r.element_type = 2"
                       " AND abs(r.element_id) IN ( %" LWTFMT_ELEMID ",%" LWTFMT_ELEMID ")"
                       " AND abs(r.element_id) != %" LWTFMT_ELEMID,
-                      topo->name, topo->id, edge1, edge2, newedge );
+                      topo->quoted_name, topo->id, edge1, edge2, newedge );
     POSTGIS_DEBUGF(1, "cb_updateTopoGeomEdgeHeal query: %s", sql->data);
 
     spi_result = SPI_execute(sql->data, false, 0);
@@ -2929,13 +2928,13 @@ cb_updateTopoGeomEdgeHeal ( const LWT_BE_TOPOLOGY* topo,
   {
     initStringInfo(sql);
     /* delete edge1 */
-    appendStringInfo( sql, "DELETE FROM \"%s\".relation r "
-                      "USING public.layer l WHERE l.level = 0"
+    appendStringInfo( sql, "DELETE FROM %s.relation r "
+                      "USING topology.layer l WHERE l.level = 0"
                       " AND l.feature_type IN ( 2, 4 )"
                       " AND l.topology_id = %d AND l.layer_id = r.layer_id "
                       " AND r.element_type = 2"
                       " AND abs(r.element_id) = %" LWTFMT_ELEMID,
-                      topo->name, topo->id, edge2 );
+                      topo->quoted_name, topo->id, edge2 );
     POSTGIS_DEBUGF(1, "cb_updateTopoGeomEdgeHeal query 1: %s", sql->data);
 
     spi_result = SPI_execute(sql->data, false, 0);
@@ -2951,15 +2950,15 @@ cb_updateTopoGeomEdgeHeal ( const LWT_BE_TOPOLOGY* topo,
 
     initStringInfo(sql);
     /* update edge2 to newedge */
-    appendStringInfo( sql, "UPDATE \"%s\".relation r "
+    appendStringInfo( sql, "UPDATE %s.relation r "
                       "SET element_id = %" LWTFMT_ELEMID
                       " *(element_id/%" LWTFMT_ELEMID
-                      ") FROM public.layer l "
+                      ") FROM topology.layer l "
                       "WHERE l.level = 0 AND l.feature_type IN (2,4)"
                       " AND l.topology_id = %d AND l.layer_id = r.layer_id"
                       " AND r.element_type = 2"
                       " AND abs(r.element_id) = %" LWTFMT_ELEMID,
-                      topo->name, newedge, edge1, topo->id, edge1 );
+                      topo->quoted_name, newedge, edge1, topo->id, edge1 );
     POSTGIS_DEBUGF(1, "cb_updateTopoGeomEdgeHeal query 2: %s", sql->data);
 
     spi_result = SPI_execute(sql->data, false, 0);
@@ -3008,7 +3007,7 @@ cb_getClosestEdge( const LWT_BE_TOPOLOGY* topo, const LWPOINT* pt, uint64_t *num
 
   appendStringInfoString(sql, "SELECT ");
   addEdgeFields(sql, fields, 0);
-  appendStringInfo(sql, " FROM \"%s\".edge_data ORDER BY geom <-> $1 ASC, edge_id ASC LIMIT 1", topo->name);
+  appendStringInfo(sql, " FROM %s.edge_data ORDER BY geom OPERATOR(public.<->) $1 ASC, edge_id ASC LIMIT 1", topo->quoted_name);
 
   POSTGIS_DEBUGF(1, "cb_getClosestEdge query: %s", sql->data);
 
@@ -3039,7 +3038,7 @@ cb_getClosestEdge( const LWT_BE_TOPOLOGY* topo, const LWPOINT* pt, uint64_t *num
   /* Got closest edge, return it */
   *numedges = 1;
 
-  edges = palloc( sizeof(LWT_ISO_EDGE) );
+  edges = (LWT_ISO_EDGE *)palloc( sizeof(LWT_ISO_EDGE) );
   row = SPI_tuptable->vals[0];
   fillEdgeFields(edges, row, SPI_tuptable->tupdesc, fields);
   SPI_freetuptable(SPI_tuptable);
@@ -3056,7 +3055,7 @@ cb_deleteFacesById(const LWT_BE_TOPOLOGY *topo, const LWT_ELEMID *ids, uint64_t 
   StringInfo sql = &sqldata;
 
   initStringInfo(sql);
-  appendStringInfo(sql, "DELETE FROM \"%s\".face WHERE face_id IN (", topo->name);
+  appendStringInfo(sql, "DELETE FROM %s.face WHERE face_id IN (", topo->quoted_name);
   for (uint64_t i = 0; i < numelems; ++i)
   {
     appendStringInfo(sql, "%s%" LWTFMT_ELEMID, (i?",":""), ids[i]);
@@ -3092,8 +3091,8 @@ cb_deleteNodesById(const LWT_BE_TOPOLOGY *topo, const LWT_ELEMID *ids, uint64_t 
   StringInfo sql = &sqldata;
 
   initStringInfo(sql);
-  appendStringInfo(sql, "DELETE FROM \"%s\".node WHERE node_id IN (",
-                   topo->name);
+  appendStringInfo(sql, "DELETE FROM %s.node WHERE node_id IN (",
+                   topo->quoted_name);
   for (uint64_t i = 0; i < numelems; ++i)
   {
     appendStringInfo(sql, "%s%" LWTFMT_ELEMID, (i?",":""), ids[i]);
@@ -3144,8 +3143,8 @@ cb_getNodeWithinBox2D(const LWT_BE_TOPOLOGY *topo, const GBOX *box, uint64_t *nu
     addNodeFields(sql, fields);
   }
   hexbox = _box2d_to_hexwkb(box, topo->srid);
-  appendStringInfo(sql, " FROM \"%s\".node WHERE geom && '%s'::geometry",
-                   topo->name, hexbox);
+  appendStringInfo(sql, " FROM %s.node WHERE geom OPERATOR(public.&&) '%s'::public.geometry",
+                   topo->quoted_name, hexbox);
   lwfree(hexbox);
   if ( elems_requested == -1 )
   {
@@ -3193,7 +3192,7 @@ cb_getNodeWithinBox2D(const LWT_BE_TOPOLOGY *topo, const GBOX *box, uint64_t *nu
     return NULL;
   }
 
-  nodes = palloc( sizeof(LWT_ISO_EDGE) * *numelems );
+  nodes = (LWT_ISO_NODE *)palloc( sizeof(LWT_ISO_NODE) * *numelems );
   for ( i=0; i<*numelems; ++i )
   {
     HeapTuple row = SPI_tuptable->vals[i];
@@ -3228,12 +3227,12 @@ cb_getEdgeWithinBox2D(const LWT_BE_TOPOLOGY *topo, const GBOX *box, uint64_t *nu
     appendStringInfoString(sql, "SELECT ");
     addEdgeFields(sql, fields, 0);
   }
-  appendStringInfo(sql, " FROM \"%s\".edge", topo->name);
+  appendStringInfo(sql, " FROM %s.edge", topo->quoted_name);
 
   if ( box )
   {
     hexbox = _box2d_to_hexwkb(box, topo->srid);
-    appendStringInfo(sql, " WHERE geom && '%s'::geometry", hexbox);
+    appendStringInfo(sql, " WHERE geom OPERATOR(public.&&) '%s'::public.geometry", hexbox);
     lwfree(hexbox);
   }
 
@@ -3283,7 +3282,7 @@ cb_getEdgeWithinBox2D(const LWT_BE_TOPOLOGY *topo, const GBOX *box, uint64_t *nu
     return NULL;
   }
 
-  edges = palloc( sizeof(LWT_ISO_EDGE) * *numelems );
+  edges = (LWT_ISO_EDGE *)palloc( sizeof(LWT_ISO_EDGE) * *numelems );
   for ( i=0; i<*numelems; ++i )
   {
     HeapTuple row = SPI_tuptable->vals[i];
@@ -3319,8 +3318,8 @@ cb_getFaceWithinBox2D(const LWT_BE_TOPOLOGY *topo, const GBOX *box, uint64_t *nu
     addFaceFields(sql, fields);
   }
   hexbox = _box2d_to_hexwkb(box, topo->srid);
-  appendStringInfo(sql, " FROM \"%s\".face WHERE mbr && '%s'::geometry",
-                   topo->name, hexbox);
+  appendStringInfo(sql, " FROM %s.face WHERE mbr OPERATOR(public.&&) '%s'::public.geometry",
+                   topo->quoted_name, hexbox);
   lwfree(hexbox);
   if ( elems_requested == -1 )
   {
@@ -3370,7 +3369,7 @@ cb_getFaceWithinBox2D(const LWT_BE_TOPOLOGY *topo, const GBOX *box, uint64_t *nu
     return NULL;
   }
 
-  faces = palloc( sizeof(LWT_ISO_EDGE) * *numelems );
+  faces = (LWT_ISO_FACE *)palloc( sizeof(LWT_ISO_FACE) * *numelems );
   for ( i=0; i<*numelems; ++i )
   {
     HeapTuple row = SPI_tuptable->vals[i];
@@ -3427,65 +3426,68 @@ static LWT_BE_CALLBACKS be_callbacks =
   cb_getClosestEdge
 };
 
+static pthread_once_t topo_lwgeom_handlers_once = PTHREAD_ONCE_INIT;
+
 static void
-xact_callback(XactEvent event, void *arg)
+topo_install_lwgeom_handlers_once(void)
 {
-  LWT_BE_DATA* data = (LWT_BE_DATA *)arg;
-  POSTGIS_DEBUGF(1, "xact_callback called with event %d", event);
-  data->data_changed = false;
+  pg_install_lwgeom_handlers();
 }
 
+static void
+topo_prepare_backend(void)
+{
+  /*
+   * Ensure PostgreSQL handlers for liblwgeom are installed exactly once per
+   * process without concurrent writes to liblwgeom's global handler pointers.
+   */
+  pthread_once(&topo_lwgeom_handlers_once, topo_install_lwgeom_handlers_once);
+
+  /*
+   * Determine whether the current transaction has already performed writes.
+   * Using GetTopTransactionIdIfAny() works safely across openGauss worker
+   * threads and thread-pool sessions without relying on per-session
+   * RegisterXactCallback registered only once in _PG_init().
+   */
+  be_data.data_changed = (GetTopTransactionIdIfAny() != InvalidTransactionId);
+  be_data.topoLoadFailMessageFlavor = 0;
+  be_data.lastErrorMsg[0] = '\0';
+
+  /*
+   * Point be_iface at static thread-local storage (zero heap allocation,
+   * independent of PostgreSQL/openGauss MemoryContext lifetimes, and safe
+   * across worker threads and thread-pool sessions).
+   */
+  if ( ! be_iface )
+  {
+    be_iface_storage.data = &be_data;
+    be_iface_storage.cb = &be_callbacks;
+    be_iface = &be_iface_storage;
+  }
+}
 
 /*
  * Module load callback
  */
-void _PG_init(void);
+extern "C" void _PG_init(void);
 void
 _PG_init(void)
 {
-  MemoryContext old_context;
-
-  /*
-   * install PostgreSQL handlers for liblwgeom
-   * NOTE: they may be already in place!
-   */
-  pg_install_lwgeom_handlers();
-
-  /* Switch to the top memory context so that the backend interface
-   * is valid for the whole backend lifetime */
-  // old_context = MemoryContextSwitchTo( TopMemoryContext );
-  topology_shared_context = AllocSetContextCreate(g_instance.instance_context,"topologp_shared_memory",0,1024*1024,1024*1024*2,SHARED_CONTEXT);
-	old_context = MemoryContextSwitchTo(topology_shared_context);
-
-  /* initialize backend data */
-  be_data.data_changed = false;
-  be_data.topoLoadFailMessageFlavor = 0;
-
-  /* hook on transaction end to reset data_changed */
-  RegisterXactCallback(xact_callback, &be_data);
-
-  /* register callbacks against liblwgeom-topo */
-  be_iface = lwt_CreateBackendIface(&be_data);
-  lwt_BackendIfaceRegisterCallbacks(be_iface, &be_callbacks);
-
-  /* Switch back to whatever memory context was in place
-   * at time of _PG_init enter.
-   * See http://www.postgresql.org/message-id/20150623114125.GD5835@localhost
-   */
-  MemoryContextSwitchTo(old_context);
+  pthread_once(&topo_lwgeom_handlers_once, topo_install_lwgeom_handlers_once);
 }
 
 /*
  * Module unload callback
+ * Note: openGauss disables dynamic library unloading (internal_unload_library
+ * is compiled out under #ifdef NOT_USED), and be_iface points to static TLS
+ * storage rather than heap memory.
  */
-void _PG_fini(void);
+extern "C" void _PG_fini(void);
 void
 _PG_fini(void)
 {
   elog(NOTICE, "Goodbye from PostGIS Topology %s", POSTGIS_VERSION);
-
-  UnregisterXactCallback(xact_callback, &be_data);
-  lwt_FreeBackendIface(be_iface);
+  be_iface = NULL;
 }
 
 /*  ST_ModEdgeSplit(atopology, anedge, apoint) */
@@ -3501,6 +3503,8 @@ Datum ST_ModEdgeSplit(PG_FUNCTION_ARGS)
   LWGEOM *lwgeom;
   LWPOINT *pt;
   LWT_TOPOLOGY *topo;
+
+  topo_prepare_backend();
 
   if ( PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2) )
   {
@@ -3572,6 +3576,8 @@ Datum ST_NewEdgesSplit(PG_FUNCTION_ARGS)
   LWPOINT *pt;
   LWT_TOPOLOGY *topo;
 
+  topo_prepare_backend();
+
   if ( PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2) )
   {
     lwpgerror("SQL/MM Spatial exception - null argument");
@@ -3641,6 +3647,8 @@ Datum ST_AddIsoNode(PG_FUNCTION_ARGS)
   LWGEOM *lwgeom;
   LWPOINT *pt;
   LWT_TOPOLOGY *topo;
+
+  topo_prepare_backend();
 
   if ( PG_ARGISNULL(0) || PG_ARGISNULL(2) )
   {
@@ -3728,6 +3736,8 @@ Datum ST_AddIsoEdge(PG_FUNCTION_ARGS)
   LWLINE *curve;
   LWT_TOPOLOGY *topo;
 
+  topo_prepare_backend();
+
   if ( PG_ARGISNULL(0) || PG_ARGISNULL(1) ||
        PG_ARGISNULL(2) || PG_ARGISNULL(3) )
   {
@@ -3806,6 +3816,8 @@ Datum ST_AddEdgeModFace(PG_FUNCTION_ARGS)
   LWLINE *line;
   LWT_TOPOLOGY *topo;
 
+  topo_prepare_backend();
+
   if ( PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2) || PG_ARGISNULL(3) )
   {
     lwpgerror("SQL/MM Spatial exception - null argument");
@@ -3877,6 +3889,8 @@ Datum ST_AddEdgeNewFaces(PG_FUNCTION_ARGS)
   LWLINE *line;
   LWT_TOPOLOGY *topo;
 
+  topo_prepare_backend();
+
   if ( PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2) || PG_ARGISNULL(3) )
   {
     lwpgerror("SQL/MM Spatial exception - null argument");
@@ -3945,7 +3959,10 @@ Datum ST_GetFaceGeometry(PG_FUNCTION_ARGS)
   LWGEOM *lwgeom;
   LWT_TOPOLOGY *topo;
   GSERIALIZED *geom;
+  MemoryContext caller_context;
   MemoryContext old_context;
+
+  topo_prepare_backend();
 
   if ( PG_ARGISNULL(0) || PG_ARGISNULL(1) )
   {
@@ -3958,6 +3975,8 @@ Datum ST_GetFaceGeometry(PG_FUNCTION_ARGS)
   PG_FREE_IF_COPY(toponame_text, 0);
 
   face_id = PG_GETARG_INT32(1) ;
+
+  caller_context = CurrentMemoryContext;
 
   if ( SPI_OK_CONNECT != SPI_connect() )
   {
@@ -3986,11 +4005,11 @@ Datum ST_GetFaceGeometry(PG_FUNCTION_ARGS)
     PG_RETURN_NULL();
   }
 
-  /* Serialize in upper memory context (outside of SPI) */
-  /* TODO: use a narrower context to switch to */
-  old_context = MemoryContextSwitchTo( TopMemoryContext );
+  /* Serialize in caller memory context (outside of SPI) */
+  old_context = MemoryContextSwitchTo( caller_context );
   geom = geometry_serialize(lwgeom);
   MemoryContextSwitchTo(old_context);
+  lwgeom_free(lwgeom);
 
   SPI_finish();
 
@@ -4031,6 +4050,7 @@ Datum ST_GetFaceEdges(PG_FUNCTION_ARGS)
 
   if (SRF_IS_FIRSTCALL())
   {
+    topo_prepare_backend();
 
     POSTGIS_DEBUG(1, "ST_GetFaceEdges first call");
     funcctx = SRF_FIRSTCALL_INIT();
@@ -4060,6 +4080,7 @@ Datum ST_GetFaceEdges(PG_FUNCTION_ARGS)
     if ( ! topo )
     {
       /* should never reach this point, as lwerror would raise an exception */
+      MemoryContextSwitchTo(oldcontext);
       SPI_finish();
       PG_RETURN_NULL();
     }
@@ -4072,11 +4093,12 @@ Datum ST_GetFaceEdges(PG_FUNCTION_ARGS)
     if ( nelems < 0 )
     {
       /* should never reach this point, as lwerror would raise an exception */
+      MemoryContextSwitchTo(oldcontext);
       SPI_finish();
       PG_RETURN_NULL();
     }
 
-    state = lwalloc(sizeof(FACEEDGESSTATE));
+    state = (FACEEDGESSTATE *)lwalloc(sizeof(FACEEDGESSTATE));
     state->elems = elems;
     state->nelems = nelems;
     state->curr = 0;
@@ -4086,7 +4108,7 @@ Datum ST_GetFaceEdges(PG_FUNCTION_ARGS)
      * Build a tuple description for a
      * getfaceedges_returntype tuple
      */
-    tupdesc = RelationNameGetTupleDesc("public.getfaceedges_returntype");
+    tupdesc = RelationNameGetTupleDesc("topology.getfaceedges_returntype");
 
     /*
      * generate attribute metadata needed later to produce
@@ -4106,7 +4128,7 @@ Datum ST_GetFaceEdges(PG_FUNCTION_ARGS)
   funcctx = SRF_PERCALL_SETUP();
 
   /* get state */
-  state = funcctx->user_fctx;
+  state = (FACEEDGESSTATE *)funcctx->user_fctx;
 
   if ( state->curr == state->nelems )
   {
@@ -4149,6 +4171,8 @@ Datum ST_ChangeEdgeGeom(PG_FUNCTION_ARGS)
   LWGEOM *lwgeom;
   LWLINE *line;
   LWT_TOPOLOGY *topo;
+
+  topo_prepare_backend();
 
   if ( PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2) )
   {
@@ -4223,6 +4247,8 @@ Datum ST_RemoveIsoNode(PG_FUNCTION_ARGS)
   LWT_ELEMID node_id;
   LWT_TOPOLOGY *topo;
 
+  topo_prepare_backend();
+
   if ( PG_ARGISNULL(0) || PG_ARGISNULL(1) )
   {
     lwpgerror("SQL/MM Spatial exception - null argument");
@@ -4283,6 +4309,8 @@ Datum ST_RemIsoEdge(PG_FUNCTION_ARGS)
   int ret;
   LWT_ELEMID node_id;
   LWT_TOPOLOGY *topo;
+
+  topo_prepare_backend();
 
   if ( PG_ARGISNULL(0) || PG_ARGISNULL(1) )
   {
@@ -4348,6 +4376,8 @@ Datum ST_MoveIsoNode(PG_FUNCTION_ARGS)
   LWPOINT *pt;
   LWT_TOPOLOGY *topo;
   POINT2D p;
+
+  topo_prepare_backend();
 
   if ( PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2) )
   {
@@ -4434,6 +4464,8 @@ Datum ST_RemEdgeModFace(PG_FUNCTION_ARGS)
   LWT_ELEMID node_id;
   LWT_TOPOLOGY *topo;
 
+  topo_prepare_backend();
+
   if ( PG_ARGISNULL(0) || PG_ARGISNULL(1) )
   {
     lwpgerror("SQL/MM Spatial exception - null argument");
@@ -4489,6 +4521,8 @@ Datum ST_RemEdgeNewFace(PG_FUNCTION_ARGS)
   LWT_ELEMID node_id;
   LWT_TOPOLOGY *topo;
 
+  topo_prepare_backend();
+
   if ( PG_ARGISNULL(0) || PG_ARGISNULL(1) )
   {
     lwpgerror("SQL/MM Spatial exception - null argument");
@@ -4541,6 +4575,8 @@ Datum ST_ModEdgeHeal(PG_FUNCTION_ARGS)
   int ret;
   LWT_ELEMID eid1, eid2;
   LWT_TOPOLOGY *topo;
+
+  topo_prepare_backend();
 
   if ( PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2) )
   {
@@ -4595,6 +4631,8 @@ Datum ST_NewEdgeHeal(PG_FUNCTION_ARGS)
   int ret;
   LWT_ELEMID eid1, eid2;
   LWT_TOPOLOGY *topo;
+
+  topo_prepare_backend();
 
   if ( PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2) )
   {
@@ -4652,6 +4690,8 @@ Datum GetNodeByPoint(PG_FUNCTION_ARGS)
   LWGEOM *lwgeom;
   LWPOINT *pt;
   LWT_TOPOLOGY *topo;
+
+  topo_prepare_backend();
 
   toponame_text = PG_GETARG_TEXT_P(0);
   toponame = text_to_cstring(toponame_text);
@@ -4723,6 +4763,8 @@ Datum GetEdgeByPoint(PG_FUNCTION_ARGS)
   LWPOINT *pt;
   LWT_TOPOLOGY *topo;
 
+  topo_prepare_backend();
+
   toponame_text = PG_GETARG_TEXT_P(0);
   toponame = text_to_cstring(toponame_text);
   PG_FREE_IF_COPY(toponame_text, 0);
@@ -4792,6 +4834,8 @@ Datum GetFaceByPoint(PG_FUNCTION_ARGS)
   LWGEOM *lwgeom;
   LWPOINT *pt;
   LWT_TOPOLOGY *topo;
+
+  topo_prepare_backend();
 
   lwpgwarning("This function should not be hit, please upgrade your PostGIS install");
 
@@ -4865,6 +4909,8 @@ Datum TopoGeo_AddPoint(PG_FUNCTION_ARGS)
   LWPOINT *pt;
   LWT_TOPOLOGY *topo;
 
+  topo_prepare_backend();
+
   if ( PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2) )
   {
     lwpgerror("SQL/MM Spatial exception - null argument");
@@ -4884,6 +4930,7 @@ Datum TopoGeo_AddPoint(PG_FUNCTION_ARGS)
       char buf[32];
       _lwtype_upper_name(lwgeom_get_type(lwgeom), buf, 32);
       lwgeom_free(lwgeom);
+      pfree(toponame);
       PG_FREE_IF_COPY(geom, 1);
       lwpgerror("Invalid geometry type (%s) passed to TopoGeo_AddPoint"
                 ", expected POINT", buf );
@@ -4894,6 +4941,8 @@ Datum TopoGeo_AddPoint(PG_FUNCTION_ARGS)
   tol = PG_GETARG_FLOAT8(2);
   if ( tol < 0 )
   {
+    lwgeom_free(lwgeom);
+    pfree(toponame);
     PG_FREE_IF_COPY(geom, 1);
     lwpgerror("Tolerance must be >=0");
     PG_RETURN_NULL();
@@ -4901,6 +4950,9 @@ Datum TopoGeo_AddPoint(PG_FUNCTION_ARGS)
 
   if ( SPI_OK_CONNECT != SPI_connect() )
   {
+    lwgeom_free(lwgeom);
+    pfree(toponame);
+    PG_FREE_IF_COPY(geom, 1);
     lwpgerror("Could not connect to SPI");
     PG_RETURN_NULL();
   }
@@ -4959,6 +5011,8 @@ Datum TopoGeo_AddLinestring(PG_FUNCTION_ARGS)
 
   if (SRF_IS_FIRSTCALL())
   {
+    topo_prepare_backend();
+
     POSTGIS_DEBUG(1, "TopoGeo_AddLinestring first call");
     funcctx = SRF_FIRSTCALL_INIT();
     newcontext = funcctx->multi_call_memory_ctx;
@@ -4982,6 +5036,7 @@ Datum TopoGeo_AddLinestring(PG_FUNCTION_ARGS)
         char buf[32];
         _lwtype_upper_name(lwgeom_get_type(lwgeom), buf, 32);
         lwgeom_free(lwgeom);
+        pfree(toponame);
         PG_FREE_IF_COPY(geom, 1);
         lwpgerror("Invalid geometry type (%s) passed to "
                   "TopoGeo_AddLinestring, expected LINESTRING", buf);
@@ -4992,6 +5047,8 @@ Datum TopoGeo_AddLinestring(PG_FUNCTION_ARGS)
     tol = PG_GETARG_FLOAT8(2);
     if ( tol < 0 )
     {
+      lwgeom_free(lwgeom);
+      pfree(toponame);
       PG_FREE_IF_COPY(geom, 1);
       lwpgerror("Tolerance must be >=0");
       PG_RETURN_NULL();
@@ -4999,6 +5056,9 @@ Datum TopoGeo_AddLinestring(PG_FUNCTION_ARGS)
 
     if ( SPI_OK_CONNECT != SPI_connect() )
     {
+      lwgeom_free(lwgeom);
+      pfree(toponame);
+      PG_FREE_IF_COPY(geom, 1);
       lwpgerror("Could not connect to SPI");
       PG_RETURN_NULL();
     }
@@ -5014,6 +5074,7 @@ Datum TopoGeo_AddLinestring(PG_FUNCTION_ARGS)
     if ( ! topo )
     {
       /* should never reach this point, as lwerror would raise an exception */
+      MemoryContextSwitchTo(oldcontext);
       SPI_finish();
       PG_RETURN_NULL();
     }
@@ -5028,11 +5089,12 @@ Datum TopoGeo_AddLinestring(PG_FUNCTION_ARGS)
     if ( nelems < 0 )
     {
       /* should never reach this point, as lwerror would raise an exception */
+      MemoryContextSwitchTo(oldcontext);
       SPI_finish();
       PG_RETURN_NULL();
     }
 
-    state = lwalloc(sizeof(FACEEDGESSTATE));
+    state = (FACEEDGESSTATE *)lwalloc(sizeof(FACEEDGESSTATE));
     state->elems = elems;
     state->nelems = nelems;
     state->curr = 0;
@@ -5051,7 +5113,7 @@ Datum TopoGeo_AddLinestring(PG_FUNCTION_ARGS)
   funcctx = SRF_PERCALL_SETUP();
 
   /* get state */
-  state = funcctx->user_fctx;
+  state = (FACEEDGESSTATE *)funcctx->user_fctx;
 
   if ( state->curr == state->nelems )
   {
@@ -5090,6 +5152,8 @@ Datum TopoGeo_AddPolygon(PG_FUNCTION_ARGS)
 
   if (SRF_IS_FIRSTCALL())
   {
+    topo_prepare_backend();
+
     POSTGIS_DEBUG(1, "TopoGeo_AddPolygon first call");
     funcctx = SRF_FIRSTCALL_INIT();
     newcontext = funcctx->multi_call_memory_ctx;
@@ -5113,6 +5177,7 @@ Datum TopoGeo_AddPolygon(PG_FUNCTION_ARGS)
         char buf[32];
         _lwtype_upper_name(lwgeom_get_type(lwgeom), buf, 32);
         lwgeom_free(lwgeom);
+        pfree(toponame);
         PG_FREE_IF_COPY(geom, 1);
         lwpgerror("Invalid geometry type (%s) passed to "
                   "TopoGeo_AddPolygon, expected POLYGON", buf);
@@ -5123,6 +5188,8 @@ Datum TopoGeo_AddPolygon(PG_FUNCTION_ARGS)
     tol = PG_GETARG_FLOAT8(2);
     if ( tol < 0 )
     {
+      lwgeom_free(lwgeom);
+      pfree(toponame);
       PG_FREE_IF_COPY(geom, 1);
       lwpgerror("Tolerance must be >=0");
       PG_RETURN_NULL();
@@ -5130,6 +5197,9 @@ Datum TopoGeo_AddPolygon(PG_FUNCTION_ARGS)
 
     if ( SPI_OK_CONNECT != SPI_connect() )
     {
+      lwgeom_free(lwgeom);
+      pfree(toponame);
+      PG_FREE_IF_COPY(geom, 1);
       lwpgerror("Could not connect to SPI");
       PG_RETURN_NULL();
     }
@@ -5145,6 +5215,7 @@ Datum TopoGeo_AddPolygon(PG_FUNCTION_ARGS)
     if ( ! topo )
     {
       /* should never reach this point, as lwerror would raise an exception */
+      MemoryContextSwitchTo(oldcontext);
       SPI_finish();
       PG_RETURN_NULL();
     }
@@ -5159,11 +5230,12 @@ Datum TopoGeo_AddPolygon(PG_FUNCTION_ARGS)
     if ( nelems < 0 )
     {
       /* should never reach this point, as lwerror would raise an exception */
+      MemoryContextSwitchTo(oldcontext);
       SPI_finish();
       PG_RETURN_NULL();
     }
 
-    state = lwalloc(sizeof(FACEEDGESSTATE));
+    state = (FACEEDGESSTATE *)lwalloc(sizeof(FACEEDGESSTATE));
     state->elems = elems;
     state->nelems = nelems;
     state->curr = 0;
@@ -5182,7 +5254,7 @@ Datum TopoGeo_AddPolygon(PG_FUNCTION_ARGS)
   funcctx = SRF_PERCALL_SETUP();
 
   /* get state */
-  state = funcctx->user_fctx;
+  state = (FACEEDGESSTATE *)funcctx->user_fctx;
 
   if ( state->curr == state->nelems )
   {
@@ -5221,6 +5293,8 @@ Datum GetRingEdges(PG_FUNCTION_ARGS)
 
   if (SRF_IS_FIRSTCALL())
   {
+    topo_prepare_backend();
+
     POSTGIS_DEBUG(1, "GetRingEdges first call");
     funcctx = SRF_FIRSTCALL_INIT();
     newcontext = funcctx->multi_call_memory_ctx;
@@ -5263,6 +5337,7 @@ Datum GetRingEdges(PG_FUNCTION_ARGS)
     pfree(toponame);
     if ( ! topo )
     {
+      MemoryContextSwitchTo(oldcontext);
       SPI_finish();
       lwpgerror("%s", cb_lastErrorMessage(&be_data));
       PG_RETURN_NULL();
@@ -5275,12 +5350,13 @@ Datum GetRingEdges(PG_FUNCTION_ARGS)
 
     if ( ! elems )
     {
+      MemoryContextSwitchTo(oldcontext);
       SPI_finish();
       lwpgerror("%s", cb_lastErrorMessage(&be_data));
       PG_RETURN_NULL();
     }
 
-    state = lwalloc(sizeof(FACEEDGESSTATE));
+    state = (FACEEDGESSTATE *)lwalloc(sizeof(FACEEDGESSTATE));
     state->elems = elems;
     state->nelems = nelems;
     state->curr = 0;
@@ -5305,7 +5381,7 @@ Datum GetRingEdges(PG_FUNCTION_ARGS)
   funcctx = SRF_PERCALL_SETUP();
 
   /* get state */
-  state = funcctx->user_fctx;
+  state = (FACEEDGESSTATE *)funcctx->user_fctx;
 
   if ( state->curr == state->nelems )
   {
@@ -5338,6 +5414,8 @@ Datum GetFaceContainingPoint(PG_FUNCTION_ARGS)
   LWGEOM *lwgeom;
   LWPOINT *pt;
   LWT_TOPOLOGY *topo;
+
+  topo_prepare_backend();
 
   toponame_text = PG_GETARG_TEXT_P(0);
   toponame = text_to_cstring(toponame_text);
